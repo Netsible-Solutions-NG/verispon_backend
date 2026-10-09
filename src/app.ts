@@ -29,7 +29,7 @@ import { createCheckoutRouter } from './routes/checkout-routes.js';
  * without raising it would let a deployment report ready against a schema that
  * is missing the newest file.
  */
-const REQUIRED_MIGRATION_COUNT = 12;
+const REQUIRED_MIGRATION_COUNT = 13;
 
 /**
  * Object storage is optional in the sense that the API still boots without it,
@@ -71,19 +71,29 @@ export function createApp() {
     }
     try {
       await requirePool().query('select 1');
+    } catch {
+      response.status(503).json({ status: 'not_ready', reason: 'database_unavailable' });
+      return;
+    }
+    try {
       const migrations = await requirePool().query<{ applied: string }>('select count(*)::text as applied from schema_migrations');
       if (Number(migrations.rows[0]?.applied ?? 0) < REQUIRED_MIGRATION_COUNT) {
         response.status(503).json({ status: 'not_ready', reason: 'database_migrations_incomplete' });
         return;
       }
-      if (!objectStorageConfigured()) {
-        response.status(503).json({ status: 'not_ready', reason: 'object_storage_not_configured' });
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === '42P01') {
+        response.status(503).json({ status: 'not_ready', reason: 'database_migrations_incomplete' });
         return;
       }
-      response.status(200).json({ status: 'ready' });
-    } catch {
       response.status(503).json({ status: 'not_ready', reason: 'database_unavailable' });
+      return;
     }
+    if (!objectStorageConfigured()) {
+      response.status(503).json({ status: 'not_ready', reason: 'object_storage_not_configured' });
+      return;
+    }
+    response.status(200).json({ status: 'ready' });
   });
 
   if (pool) {

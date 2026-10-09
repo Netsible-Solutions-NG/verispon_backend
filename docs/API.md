@@ -1,11 +1,12 @@
 # HTTP API
 
-The contract a client codes against. Every route below exists in
-`apps/web/src/app/api` and behaves as written; where behaviour is not yet
-implemented, §7 says so rather than describing a wish.
+Version 1 of the deployed Express backend contract. Route behaviour is based on
+`src/routes`, `src/services`, and `src/repositories`; `BACKEND.md` and
+`STATE_MACHINES.md` explain the design and lifecycle.
 
-Read this alongside `BACKEND.md` for the schema and service rules, and
-`STATE_MACHINES.md` for the lifecycle. This document is the wire format only.
+The machine-readable contract is [`openapi.yaml`](../openapi.yaml). Read this
+alongside `BACKEND.md` for the schema and service rules, and
+`STATE_MACHINES.md` for the lifecycle.
 
 ---
 
@@ -13,27 +14,22 @@ Read this alongside `BACKEND.md` for the schema and service rules, and
 
 ### 1.1 Naming and casing
 
-The wire is `camelCase`, matching the domain types. It is **not** `snake_case`:
-the API is consumed by this repository's own client, so there is one casing, not
-two with a converter between them. PostgreSQL columns are `snake_case` and the
-mapping happens inside the repository implementation, below the API.
+The current API uses `snake_case` for transaction and checkout fields and
+`camelCase` account fields. Follow each route's documented shape. A future
+version should unify these before claiming a camelCase-only contract.
 
 | Layer | Casing |
 | --- | --- |
-| JSON on the wire, domain types | `camelCase` |
+| JSON on the wire | Route-specific; see below |
 | SQL columns, ledger accounts | `snake_case` |
 
 ### 1.2 Money
 
-Every money field is an **integer number of kobo**, suffixed `Kobo`, never a float
-and never a formatted string. `4500000` is ₦45,000. Naira exists only at the
-formatting boundary, in the client.
-
-The one exception is the create endpoint, which accepts `amount` as a **string**
-(`"450,000"`, `"₦450,000"`, `"450000.50"`) because it is typed by a human into a
-phone keypad. It is parsed server-side by `parseAmountToKobo` and stored as
-`amountKobo`. Anything with more than two decimal places is rejected rather than
-rounded.
+Every transaction money field is an integer number of kobo named `*_kobo`.
+Create accepts `amount_kobo` as a positive, safe JSON integer. A frontend that
+collects Naira text must parse it at the UI boundary using decimal-string logic,
+reject more than two fractional digits and unsafe values, then send integer
+kobo. Do not use floating-point arithmetic for money.
 
 ### 1.3 Timestamps
 
@@ -42,33 +38,33 @@ is the evidence `timestamp` field, which is the same format.
 
 ### 1.4 Errors
 
-Every error is a flat object with a single `error` string. There is no code, no
-field map, and no nested structure — `apps/web/src/server/api-helpers.ts` is the
-only place errors are shaped.
+Backend errors use `{ "error": { "code": string, "message": string } }`.
+Validation failures may additionally include a `fields` array. Clients should
+render `error.message`, not coerce the whole `error` object to a string.
 
 ```json
-{ "error": "Enter the other party's Verispon reference, for example VSP-A-0002." }
+{ "error": { "code": "UNAUTHENTICATED", "message": "Authentication required" } }
 ```
 
 | Status | Raised when |
 | --- | --- |
-| `400` | Validation failed, or the body was not the expected shape |
+| `422` | Validation failed, or the body was not the expected shape |
 | `401` | No session, or the session is unreadable |
-| `403` | Engine-only transition requested, or a repository `FORBIDDEN` |
+| `403` | Caller lacks a required role/capability, or origin is not allowed |
 | `404` | Not found, **or** the caller is not a party (deliberately identical) |
 | `409` | Illegal transition, duplicate email/phone, dispute already open |
 | `429` | Throttled — sign-in, or recovery sends |
-| `500` | Unexpected. Logged server-side, reported as `"Something went wrong. Try again."` |
+| `500` | Unexpected. Logged server-side, reported generically as `"Internal server error"` |
 
 A `404` never distinguishes "no such transaction" from "not your transaction".
-Distinguishing them enumerates references, so a caller who guesses `VSP-0007`
+Distinguishing them enumerates references, so a caller who guesses a reference
 learns nothing about whether it exists.
 
-The `RepositoryError.code` → status mapping, in `api-helpers.ts`:
+Common error code → status mapping:
 
 | `code` | Status |
 | --- | --- |
-| `VALIDATION` | 400 |
+| `VALIDATION` | 422 |
 | `NOT_FOUND` | 404 |
 | `FORBIDDEN` | 403 |
 | `CONFLICT` | 409 |
@@ -76,51 +72,49 @@ The `RepositoryError.code` → status mapping, in `api-helpers.ts`:
 
 ### 1.5 Authentication
 
-All routes except the auth endpoints and `GET /checkout/:token` require the
-session cookie.
+Authenticated account, transaction, evidence, and admin routes require the
+session cookie. Public exceptions include auth and health routes,
+`GET /checkout/:token`, and provider webhooks, which use their own verification.
 
 | Property | Value |
 | --- | --- |
 | Name | `verispon_session` |
 | Value | `base64url(payload).base64url(hmac_sha256(payload))` |
-| Payload | `{ accountId, issuedAt, roles }` |
+| Payload | `{ accountId, issuedAt }` |
 | Lifetime | 7 days |
-| Flags | `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` in production |
+| Flags | `HttpOnly`, `Path=/`, `SameSite` follows `SESSION_SAME_SITE` (the Render blueprint sets `none`); `Secure` in production or with `SameSite=None` |
 
 `SESSION_SECRET` must be at least 32 characters. Without it, production **fails
 closed**: every session is rejected rather than falling back to a default.
 
-The account is re-read from the store on every request, so a soft-deleted account
-stops working immediately without a revocation list. `roles` in the cookie is a
-rendering convenience only and is never trusted for authorisation.
+The cookie contains only the account ID and issue time; the account is re-read
+from the store on every request, so a soft-deleted account stops working
+immediately without a revocation list. Roles are never taken from the cookie.
 
-### 1.6 No idempotency header yet
+### 1.6 Idempotency
 
-`BACKEND.md` §3.5 specifies an `Idempotency-Key` header and an `idempotency_keys`
-table. **Neither exists.** Today a repeated `POST` creates a second transaction.
-This is the first thing to add when the Postgres repository lands, because the
-payment and release endpoints must not be retryable into a double posting.
+Mutating transaction, dispute, evidence-upload, and webhook operations that call
+`idempotencyContext` require an `Idempotency-Key` header. Reusing a key with a
+different request body returns `409`. Some account mutations and evidence
+deletion do not yet use this mechanism.
 
 ---
 
 ## 2. Reference formats
 
-Public references are quoted aloud in WhatsApp messages, so they are short,
-sequential, and shaped by kind.
+Public references are short and quoted aloud in WhatsApp messages. Current
+repositories generate random six-digit references; they are not database
+sequences.
 
 | Kind | Format | Example | Source |
 | --- | --- | --- | --- |
-| Account | `VSP-A-` + 4 digits | `VSP-A-0002` | `accountReference()` |
-| Transaction | `VSP-` + 4 digits | `VSP-0007` | `transactionReference()` |
-| Dispute | `DSP-` + 4 digits | `DSP-0003` | `disputeReference()` |
+| Account | `VSP-` + 6 digits | `VSP-123456` | `PostgresAccountRepository` |
+| Transaction | `VSP-` + 6 digits | `VSP-654321` | `PostgresTransactionRepository` |
 | Checkout token | 32 lowercase hex chars | `d6a6e1cebffb33dca49fb6a0607abe11` | `newCheckoutToken()` |
 
-An account reference is validated against `^VSP-[A-Z]-\d{4}$` wherever one is
-entered. The checkout token is validated against `^[0-9a-f]{32}$` and nothing
-else; a malformed token is a `404`, never a `500`.
-
-Sequences are stored, not generated in memory, so references stay unique across
-restarts and across instances.
+References should be treated as opaque strings. The checkout token is validated
+against `^[0-9a-f]{32}$` and nothing else; a malformed token is a `404`, never a
+`500`.
 
 ---
 
@@ -134,7 +128,7 @@ restarts and across instances.
   "email": "amina@example.com",
   "phone": "2348030000001",
   "passcode": "123456",
-  "role": "BUYER"
+  "roles": ["BUYER"]
 }
 ```
 
@@ -144,18 +138,31 @@ restarts and across instances.
 | `email` | must match an email pattern; lowercased; unique |
 | `phone` | E.164 digits, no leading `+`; unique; any of the supported countries |
 | `passcode` | exactly 6 digits |
-| `role` | `BUYER` or `SELLER` only |
+| `roles` | An optional array containing `BUYER` and/or `SELLER`; never `ADMIN` |
 
 `ADMIN` is refused — `SELF_ASSIGNABLE_ROLES` is `["BUYER", "SELLER"]` because the
 admin console does not exist. An account may hold both roles; see §4.
 
-`201`:
+`201` sets the session cookie and returns:
 
 ```json
-{ "account": { "id": "…", "reference": "VSP-A-0001" } }
+{
+  "account": {
+    "id": "…",
+    "reference": "VSP-123456",
+    "name": "Amina Bello",
+    "email": "amina@example.com",
+    "phone": "2348030000001",
+    "roles": ["BUYER"],
+    "capabilities": [],
+    "email_verified_at": null,
+    "phone_verified_at": null
+  }
+}
 ```
 
-Sets the session cookie. Never returns the passcode or its digest.
+`roles` defaults to `["BUYER"]`; only `BUYER` and `SELLER` are self-assignable.
+Never returns the passcode or its digest.
 
 ### `POST /api/auth/login`
 
@@ -166,8 +173,7 @@ Sets the session cookie. Never returns the passcode or its digest.
 `identifier` is a phone number in any accepted format or an email address. The
 server classifies it.
 
-`200` with the same body as register. `401` with
-`{"error":"Those details don't match an account."}` for **every** failure —
+`200` with the same account shape as register. `401` for **every** credential failure —
 unknown account, wrong passcode, and malformed identifier alike. A message that
 distinguished them would let a caller enumerate which numbers are registered.
 
@@ -180,7 +186,7 @@ per-address limit is far higher than the per-identifier one.
 
 ### `POST /api/auth/logout`
 
-No body. Clears the cookie. Always `200`.
+No body. Clears the cookie and returns `204`.
 
 ### `POST /api/auth/recover`
 
@@ -191,16 +197,24 @@ No body. Clears the cookie. Always `200`.
 Sends a six-digit code over WhatsApp. Ten-minute life, one live code per account,
 older codes invalidated, digest stored rather than the code.
 
-`200` regardless of whether the account exists, for the same enumeration reason
+`202` regardless of whether the account exists, for the same enumeration reason
 as login. `429` after 3 sends per identifier per hour.
 
 ### `POST /api/auth/recover/verify`
 
 ```json
-{ "identifier": "2348030000001", "code": "123456", "passcode": "654321" }
+{ "identifier": "2348030000001", "code": "123456", "new_passcode": "654321" }
 ```
 
-`200` and a fresh session on success. `400` on a bad shape, `401` on a wrong code.
+The replacement passcode field is `new_passcode`.
+`200` and a fresh session on success. `422` on a bad shape, `401` on a wrong code.
+
+### `GET /api/auth/me`
+
+Requires a valid session. Returns the safe account projection used by the
+dashboard: `id`, `reference`, `name`, `email`, `phone`, `roles`, `capabilities`,
+`email_verified_at`, and `phone_verified_at`. Dates are ISO-8601 UTC or `null`.
+Passcodes, digests, and session tokens are never included in the JSON body.
 
 ---
 
@@ -229,39 +243,43 @@ filters on `buyer.accountId = $account OR seller.accountId = $account`.
 }
 ```
 
-`TransactionRecord` is the domain type from `domain/transaction-record.ts`. Note
-that **`checkout.token` is included in this response**. That is safe today because
-the route is scoped to parties, but it is the reason §5.4 says listings must never
-be reused for anything wider.
+List entries are a compact projection containing `id`, `reference`, `title`,
+`state`, the caller's transaction `role`, `counterparty_name`, `amount_kobo`,
+and `updated_at`. Results are ordered by `updated_at` descending. The total is
+the count before pagination. The checkout capability is not included in list
+responses.
 
 ### `POST /api/transactions`
 
-Opens a transaction. **Either side may open one.**
+Opens a transaction. Either side may open one; `initiator_role` explicitly
+chooses the initiating side and the backend verifies it against stored roles.
 
 ```json
 {
   "title": "Black shoe, size 42",
   "description": "Genuine leather, worn twice.",
-  "amount": "20,000",
-  "counterpartyReference": "VSP-A-0001",
-  "photosEnabled": true,
+  "amount_kobo": 2000000,
+  "initiator_role": "BUYER",
+  "counterparty_reference": "VSP-123456",
+  "photos_enabled": true,
   "delivery": {
     "method": "SELLER_RIDER",
-    "pickupAddress": "University of Lagos",
-    "destinationAddress": "14 Glover Road, Lagos",
-    "deliveryWindow": "Tuesday morning"
+    "pickup_address": "University of Lagos",
+    "destination_address": "14 Glover Road, Lagos",
+    "delivery_window": "Tuesday morning"
   }
 }
 ```
 
 | Field | Rules |
 | --- | --- |
-| `title` | 4–120 characters after trimming |
-| `description` | optional, ≤ 1000 characters |
-| `amount` | string, parses to a positive integer number of kobo |
-| `counterpartyReference` | `^VSP-[A-Z]-\d{4}$` |
-| `photosEnabled` | optional boolean, defaults to `false`; accepted from either role |
-| `delivery` | optional; **read only when the session account is a seller** |
+| `title` | 3–140 characters after trimming |
+| `description` | optional, ≤ 2000 characters |
+| `amount_kobo` | positive, safe integer |
+| `initiator_role` | required `BUYER` or `SELLER`; must be assigned to the caller |
+| `counterparty_reference` | non-empty reference; counterparty must hold the opposite role and be verified |
+| `photos_enabled` | optional boolean, defaults to `false`; accepted from either role |
+| `delivery` | optional; accepted only for seller initiation and persisted on the transaction |
 
 `photosEnabled` turns on the condition-photo pair. When it is `true` the seller
 must upload an `ITEM_BEFORE_TRANSACTION` before the transaction can move to
@@ -270,38 +288,30 @@ must upload an `ITEM_BEFORE_TRANSACTION` before the transaction can move to
 prompted and never blocks. A before/after mismatch moves no money and changes no
 state; it is evidence for dispute assessment. See `BACKEND.md` §6.3.
 
-**Which side you are is decided by your roles, not by this request.** A `SELLER`
-opening a transaction is recorded as its seller; a `BUYER` opening one is recorded
-as its buyer. An account holding both roles opens as the **buyer**, because it is
-the side asking for goods and the side whose money will be held. The repository
-decides this; the client cannot choose.
+`initiator_role` is a request, not authority: the backend checks the role against
+the caller's stored account roles. An account with both roles must choose the
+side that applies to this deal.
 
 Consequences worth knowing before you build against it:
 
-- The client never sends a buyer id or a seller id. It sends a reference, and the
-  counterparty is resolved from it. A client cannot open a transaction against
-  someone who has not agreed to be on it.
-- `delivery` from a buyer is **dropped, not rejected**. A buyer has not agreed a
-  pickup or a window, so recording one would put words in the seller's mouth.
-- The same rules run server-side as in the browser: `validateDraft` for the
-  transaction, `validateDeliveryDraft` for the delivery. The server's copy is the
-  one that decides.
+- The client never sends buyer/seller account IDs. The backend assigns the
+  caller and resolves the counterparty reference to the opposite role.
+- `delivery` from a buyer is rejected. Only the seller may propose delivery
+  details, and these are returned to both parties in their authenticated detail.
 
 `201`:
 
-```json
-{ "transaction": { /* … */ "checkout": { "token": "…", "expiresAt": "…" } } }
-```
+The created transaction projection is returned directly (not wrapped in a
+`transaction` property). Its money and delivery fields use snake_case.
 
 Refusals:
 
 | Condition | Status | Body |
 | --- | --- | --- |
-| Invalid title/amount/reference | `400` | the specific message |
-| Invalid delivery | `400` | the specific message |
-| No account matches the reference | `404` | `No account matches that reference.` |
-| Reference is your own | `400` | `You cannot start a transaction with yourself.` |
-| You are unverified | `400` | `Verify an email address or a phone number before you open a transaction.` |
+| Invalid request shape | `422` | validation error object |
+| Caller lacks `initiator_role` | `403` | role not assigned |
+| Delivery from a buyer | `422` | seller-only delivery message |
+| No eligible counterparty | `404` | generic not found |
 
 Fees are computed server-side and frozen onto the row. A client sending
 `buyerFeeKobo` is ignored. Every transaction is issued a checkout link at creation
@@ -309,21 +319,22 @@ Fees are computed server-side and frozen onto the row. A client sending
 
 ### `GET /api/transactions/:id`
 
-`:id` accepts a uuid **or** a public reference (`VSP-0007`).
+`:id` accepts a UUID.
 
 `200`:
 
 ```json
 {
-  "transaction": { /* TransactionRecord */ },
-  "counterparty": { "id": "…", "reference": "VSP-A-0001", "name": "Amina Bello", "verified": true },
-  "viewerRole": "seller"
+  "id": "…",
+  "reference": "VSP-654321",
+  "role": "seller",
+  "counterparty": { "id": "…", "reference": "VSP-123456", "name": "Amina Bello", "verified": true }
 }
 ```
 
-`viewerRole` is `buyer` or `seller` — the role **on this transaction**, which is
-not always the account's role: an account holding both roles is the buyer on the
-transactions it opens.
+The detail projection is returned directly, not wrapped in `transaction`.
+`role` is the caller's side on this transaction. Delivery details and the
+persisted delivery event history are included in this party-scoped response.
 
 Two rules that are not obvious from the shape:
 
@@ -342,9 +353,9 @@ Every transaction is issued an unguessable token at creation. The token is the
 **capability** that grants access to the checkout page: `/checkout/:token` needs no
 account, because the buyer may be paying for the first time. It lives 24 hours.
 
-The token is deliberately *not* the public reference. References are sequential
-and public — `VSP-0007` is guessable — so a reference cannot be what a buyer
-clicks in a message from a stranger.
+The token is deliberately *not* the public reference. References are shorter and
+less secret than the token, so a reference cannot be what a buyer clicks in a
+message from a stranger.
 
 ### Storage shape
 
@@ -374,9 +385,12 @@ A record with **no** checkout is `closed`, never `open` by default. A malformed
 
 ### `GET /checkout/:token`
 
-A **page**, not an API route: public, `noindex, nofollow`, no session. It renders
-the item, the fee breakdown and total payable, what the money is protected by, the
-delivery details if the seller supplied any, and a countdown.
+A public JSON endpoint used by the frontend's checkout page: `noindex`,
+`no-store`, no session. It returns the item, amount and fee breakdown, checkout
+availability, expiry, and limited delivery information. It does not return
+buyer/seller identity, account references, phone numbers, email addresses, or
+pickup/destination addresses. The checkout token is a bearer capability: do not
+log or cache it.
 
 It **cannot mark a transaction paid**. `FUNDED` is engine-only, because "the money
 arrived" is a fact about a bank, not something a browser may assert.
@@ -427,34 +441,17 @@ The route, in order:
    under a lock, rejects a repeat of the current state, and appends the timeline
    entry.
 
-`200` with `{ "transaction": … }`. `409` on an illegal transition, including
+`200` with `{ "transaction_id": "...", "state": "..." }`. `409` on an illegal transition, including
 repeating the state already held.
 
-### `POST /api/transactions/:id/evidence` — **also opens a dispute**
+### Evidence routes
 
-This path serves two purposes, because from the buyer's point of view raising a
-dispute is one action and its first step is collecting evidence.
-
-- `POST` → open a dispute
 - `PUT` → upload evidence (multipart)
 - `GET` → list evidence plus the stage the current state expects
 - `DELETE` → remove one item
 
-`POST` body:
-
-```json
-{ "reason": "ITEM_NOT_AS_DESCRIBED", "summary": "The listing said full-grain leather…" }
-```
-
-`reason` ∈ `ITEM_NOT_AS_DESCRIBED`, `ITEM_NOT_RECEIVED`, `ITEM_DAMAGED`,
-`PAYMENT_PROBLEM`, `DELIVERY_PROBLEM`, `OTHER`. `summary` is **required**, 20–2000
-characters: a dispute is an assessment, and an assessment needs the party's
-account. A reason alone would put the burden of reconstructing the complaint on
-Verispon.
-
-There is a dedicated `POST /api/transactions/:id/dispute` route with the same
-contract and better refusal messages. **Prefer it.** The `POST` on this path is
-legacy.
+Disputes use the distinct `POST /api/transactions/:id/dispute` route. There is no
+POST handler on the evidence path.
 
 | Condition | Status |
 | --- | --- |
@@ -465,7 +462,8 @@ legacy.
 
 Only the buyer may raise one, ever: a dispute pauses the seller's payout, so
 letting a seller open it would let them withhold money they are owed by raising a
-claim. The seller answers with evidence.
+claim. The seller can submit a dispute response through
+`POST /api/transactions/:id/dispute/response`, as well as add evidence.
 
 `PUT` is `multipart/form-data`:
 
@@ -473,7 +471,7 @@ claim. The seller answers with evidence.
 | --- | --- |
 | `files` | Repeatable. At least one required. |
 | `type` | An `EvidenceType`. Required. |
-| `description` | Optional. **Not length-checked server-side**; the UI caps it at 280. Add a `check` before trusting it. |
+| `description` | Optional, maximum 1000 characters. |
 
 Limits, from `validateEvidenceSubmission`:
 
@@ -486,7 +484,10 @@ Limits, from `validateEvidenceSubmission`:
 
 The declared `content-type` is **not trusted**. The decoded bytes are what is
 size-checked and what is written. The filename is never used as a path segment;
-the stored name is generated. `201` returns `{ "evidence": [...] }`.
+the stored name is generated. `201` returns `{ "evidence": [{ "id": "…", "url": "/api/evidence/…" }] }`.
+Evidence list items additionally include `type`, `stage`, `uploader_name`,
+`content_type`, `bytes`, `description`, and `created_at`. The URL is an
+authenticated API route, not a storage URL.
 
 `DELETE` takes `?evidenceId=`. Only the uploader may remove their own item, and
 only before `RELEASED` or `COMPLETED` — once money has moved, the record of what
@@ -497,10 +498,8 @@ was submitted is the record of what was agreed.
 Streams one stored file. Requires a session **and** party membership: `404`
 otherwise, on the same reasoning as every other resource route.
 
-The path is rebuilt from the upload directory rather than trusting the parameter,
-and the filename is matched against the known evidence items, so a crafted name
-cannot read an arbitrary path. Served with `Cache-Control: private, immutable` and
-`X-Content-Type-Options: nosniff`.
+The identifier is resolved through the evidence row; storage keys are never
+returned. Served with `Cache-Control: private, no-store`.
 
 **This route is the one most likely to be missed when writing an authorisation
 matrix.** Evidence is what a dispute is decided on; a presigned object URL alone
@@ -508,54 +507,43 @@ would leak it to anyone who obtained the link.
 
 ---
 
-## 7. Not implemented
+## 7. Deployment health
+
+- `GET /health` proves only that the Node process can answer HTTP (`200
+  {"status":"ok"}`). It does not check dependencies.
+- `GET /health/ready` checks database connectivity, the expected 12 migrations,
+  and Cloudinary configuration. It returns `200 {"status":"ready"}` only when
+  all checks pass; otherwise it returns `503` with a safe reason.
+
+## 8. Not implemented or unavailable
 
 Documented because a client will want them, and because building against a wish
 produces a broken integration.
 
 | Route | Purpose | Blocker |
 | --- | --- | --- |
-| `POST /api/internal/payments/confirm` | Banking partner settlement webhook | No banking adapter. **Highest priority.** |
-| `POST /api/internal/payouts/settle` | Payout settlement confirmation | No banking adapter |
 | `POST /api/internal/deliveries/events` | Rider/courier tracking event | Rider identity undecided |
-| `POST /api/internal/disputes/:id/resolve` | Admin resolution | No admin authz, no console |
-| `GET`/`POST /api/whatsapp` | Meta webhook | **Does not exist.** See §8 |
-| `/api/admin/*` | Console | Deferred |
+| `POST /api/internal/deliveries/events` | Rider/courier tracking event | No route |
 
-These are internal: authenticated by a shared secret plus an allowlisted source,
-never by a session cookie. An unverified webhook signature is a public write
-endpoint with money attached.
-
-### Idempotency, again
-
-`BACKEND.md` §3.5 and §6.1 require `Idempotency-Key` on every mutation. It is not
-implemented. When it is, the semantics are: same key + same body hash replays the
-stored response verbatim; same key + different body is `409`.
+Nomba payment and payout callback routes, admin routes, and the WhatsApp webhook
+are present in this backend source. Their production operation still depends on
+correct provider credentials, signatures, database availability, and configured
+deployment environment. A route existing in source does not prove that a
+provider has been configured to call it.
 
 ---
 
-## 8. The WhatsApp webhook does not exist
+## 9. WhatsApp
 
-`docs/WHATSAPP_BOT_PLAN.md` previously listed `src/app/api/whatsapp/route.ts` as
-**Done**, and the previous version of this file documented its request and
-response shapes. Neither was true. There is no such route, so Meta cannot reach
-Verispon today.
-
-What exists in `src/lib/` is the pieces *around* it: payload parsing and signature
-verification (`whatsapp-webhook.ts`), the outbound sender (`meta-whatsapp.ts`), env
-config (`meta-config.ts`), session and escrow file stores. What does not exist is
-the route that binds them, and the engine integration — `whatsapp-bot.ts` keeps
-its own ten-step session and writes to `window.localStorage` behind a
-`typeof window` guard, so it persists nothing when a server calls it.
-
-When it is built it must map inbound commands onto **the same services the web
-routes call**, not onto its own state machine. A WhatsApp command that can do
-something the dashboard cannot is a privilege escalation path. See
-`WHATSAPP_BOT_PLAN.md`.
+The backend implements `GET` and `POST /api/whatsapp/webhook`. The GET route
+handles provider verification; POST validates the Meta signature, deduplicates
+inbound message IDs, and delegates supported commands to backend services.
+Outbound messages are queued for the worker. Production use requires the Meta
+webhook settings and outbound credentials described in `README.md`.
 
 ---
 
-## 9. Full route index
+## 10. Full route index
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -564,14 +552,15 @@ something the dashboard cannot is a privilege escalation path. See
 | `POST` | `/api/auth/logout` | session | Clear the session |
 | `POST` | `/api/auth/recover` | — | Issue a recovery code |
 | `POST` | `/api/auth/recover/verify` | — | Set a new passcode |
+| `GET` | `/api/auth/me` | session | Read the safe account profile |
 | `GET` | `/api/transactions` | session | List the caller's transactions |
 | `POST` | `/api/transactions` | session | Open a transaction |
 | `GET` | `/api/transactions/:id` | party | Read one transaction |
 | `POST` | `/api/transactions/:id/transition` | party | Request a state change |
 | `GET` | `/api/transactions/:id/evidence` | party | List evidence + expected stage |
 | `PUT` | `/api/transactions/:id/evidence` | party | Upload evidence (multipart) |
-| `POST` | `/api/transactions/:id/evidence` | party | Open a dispute (legacy — use `/dispute`) |
 | `DELETE` | `/api/transactions/:id/evidence` | party, uploader | Remove one item |
 | `POST` | `/api/transactions/:id/dispute` | buyer | Open a dispute |
+| `POST` | `/api/transactions/:id/dispute/response` | seller | Respond to a dispute |
 | `GET` | `/api/evidence/:transactionId/:filename` | party | Stream one evidence file |
-| — | `/checkout/:token` | token | Buyer payment page (not an API route) |
+| `GET` | `/checkout/:token` | token | Public, privacy-limited checkout JSON |

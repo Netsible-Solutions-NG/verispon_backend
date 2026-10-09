@@ -50,7 +50,7 @@ export function createEvidenceRouter(auth: AuthService, evidence: EvidenceServic
     } catch (error) { next(error); }
   });
 
-  router.post('/transactions/:id/evidence', requireSameOrigin, requireAuth(auth), upload.array('files', 5), async (request, response, next) => {
+  router.put('/transactions/:id/evidence', requireSameOrigin, requireAuth(auth), upload.array('files', 5), async (request, response, next) => {
     try {
       const transactionId = parseTransactionId(request.params.id);
       const type = evidenceTypeSchema.parse(request.body.type);

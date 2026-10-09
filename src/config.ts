@@ -41,7 +41,7 @@ export const configSchema = z.object({
 });
 
 export const config = configSchema.parse(process.env);
-export const APPLICATION_SECRET = config.SESSION_SECRET ?? 'local-development-session-secret-change-this-value';
+export const APPLICATION_SECRET = config.SESSION_SECRET ?? '2134567899234511';
 
 if (config.NODE_ENV === 'production' && !config.SESSION_SECRET) {
   throw new Error('SESSION_SECRET must be configured in production');

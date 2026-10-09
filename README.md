@@ -39,7 +39,7 @@ flowchart LR
     Migrate["Release step<br/>npm run db:migrate"] -->|Direct database connection| Postgres
 ```
 
-The web client and WhatsApp bot share the same backend services and escrow rules. The API writes notification and provider work to PostgreSQL's outbox; the separate worker processes it and calls the relevant provider. Database migrations run as a release step using the direct PostgreSQL connection, while the API and worker use the Supabase pooler.
+The web client and WhatsApp bot share the same backend services and escrow rules. The API writes notification and provider work to PostgreSQL's outbox; the separate worker processes it and calls the relevant provider. Database migrations run as a release step using the direct PostgreSQL connection (or the session pooler where direct DNS/network access is unavailable), while the API and worker use the Supabase pooler.
 
 ## Local setup
 
@@ -57,7 +57,13 @@ The web client and WhatsApp bot share the same backend services and escrow rules
 5. The API listens on `http://localhost:4000`; liveness is `/health` and readiness is `/health/ready`.
 6. Run `npm test` and `npm run build` before deploying.
 
-`/health/ready` stays `503` until the database, all twelve migrations and Cloudinary credentials are present, so it doubles as the check that this wiring is complete.
+`/health/ready` stays `503` until the database, all thirteen migrations and Cloudinary credentials are present, so it doubles as the check that this wiring is complete.
+Render uses `/health/ready` as its service health check, so a deployment is not
+marked healthy merely because the Node process answers `/health`.
+
+The current HTTP contract is documented in [docs/API.md](docs/API.md) and
+machine-readable in [openapi.yaml](openapi.yaml). `/health` is liveness only;
+`/health/ready` is the dependency gate.
 
 ## Database setup
 
@@ -69,20 +75,24 @@ not interchangeable:
 
 | String | Where | Why |
 | --- | --- | --- |
-| Direct (`db.<ref>.supabase.co:5432`) | `npm run db:migrate` only | The runner takes a session-scoped advisory lock so two deploys cannot apply the same migration. A pooler releases the session between statements, so the lock would silently not be held. `scripts/migrate.ts` refuses a pooler host outright. |
-| Pooler (`<region>.pooler.supabase.com:6543`) | the running API and worker | The connection budget is shared with the dashboard and every other client. This service opens up to 10 connections per process across two processes. |
+| Direct (`db.<ref>.supabase.co:5432`) | `npm run db:migrate`; preferred when DNS/network supports it | The runner takes a session-scoped advisory lock so two deploys cannot apply the same migration. Some networks cannot resolve or reach the direct endpoint. |
+| Session pooler (`<region>.pooler.supabase.com:5432`) | `npm run db:migrate` when direct access is unavailable; API/worker if needed | Session mode retains the server connection and supports the advisory lock. |
+| Transaction pooler (`<region>.pooler.supabase.com:6543`) | API and worker runtime | Do not use for migrations: transaction pooling can release the server session between statements. |
 
 Use `?sslmode=verify-full` on both. `require` is verified today, but pg-connection-string
 warns that it stops being verified in pg v9.
 
-Swap the URL between the two before and after migrating:
+Use the direct URL for migrations when available. If its hostname fails to resolve
+on your network, use Supabase's **Session pooler** URL on port `5432`; do not use
+the Transaction pooler URL on port `6543` for migrations. The runner rejects
+transaction-mode pooler connections:
 
 ```powershell
-# direct string
+# direct connection, or session pooler on port 5432
 $env:DATABASE_URL='postgresql://postgres:<password>@db.<ref>.supabase.co:5432/postgres?sslmode=verify-full'
 npm run db:migrate
 
-# pooler string for normal running
+# transaction pooler string for normal running
 $env:DATABASE_URL='postgresql://postgres.<ref>:<password>@<region>.pooler.supabase.com:6543/postgres?sslmode=verify-full'
 npm run dev
 ```
@@ -131,7 +141,7 @@ The API process and worker are separate. To run a worker locally, set `ENABLE_WO
 
 - Create the Render service from the repository's `render.yaml` Blueprint. It deploys the API with `npm ci && npm run build` and `npm start`; Render generates `SESSION_SECRET`.
 - The Blueprint deliberately does not set `DATABASE_URL` because no database is connected yet. In this state `/health` succeeds, but `/api/*` responds with `503 NOT_CONFIGURED`, and `/health/ready` remains `503`. Connect Supabase before treating the API as ready.
-- In the Render service's environment, set `DATABASE_URL` to the Supabase **pooler** connection string and keep SSL enabled. Apply migrations separately using the Supabase **direct** database URL: set it as `DATABASE_URL` in the release shell and run `npm run db:migrate`. The migration runner refuses pooler URLs.
+- In the Render service's environment, set `DATABASE_URL` to the Supabase **transaction pooler** connection string and keep SSL enabled. Apply migrations separately using the Supabase **direct** database URL, or the **session pooler** on port `5432` if direct DNS/network access is unavailable; set it as `DATABASE_URL` in the release shell and run `npm run db:migrate`. The migration runner refuses transaction-pooler URLs.
 - Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` in Render too; readiness remains `503` until evidence storage is configured.
 - `WEB_ORIGIN` is set to `https://verispon.com` in the Blueprint; update it if the frontend uses another origin. The frontend must send credentialed API requests because auth uses a session cookie. `SESSION_SAME_SITE=none` supports requests from a frontend on a different site; production cookies are secure.
 - Add a separate Render background worker after Supabase is connected. Use build command `npm ci && npm run build`, start command `npm run worker`, and set `ENABLE_WORKERS=true` only on the worker service. Set the same runtime `DATABASE_URL` and provider secrets required by the worker.
@@ -179,7 +189,8 @@ Resend:
 - `POST /api/auth/verification/send`, `/verification/confirm`
 - `POST /api/auth/whatsapp-consent`, `/whatsapp-opt-out`; `GET /api/auth/me`
 - `GET|POST /api/transactions`; `GET /api/transactions/:id`
-- `POST /api/transactions/:id/transition`, `/evidence`, `/dispute`, `/dispute/response`
+- `POST /api/transactions/:id/transition`, `/dispute`, `/dispute/response`
+- `PUT /api/transactions/:id/evidence` (`multipart/form-data`)
 - `GET|DELETE /api/transactions/:id/evidence` (`DELETE` takes `?evidenceId=`)
 - `GET /api/evidence/:transactionId/:file`
 - `GET /checkout/:token` — **no session**, the token is the credential
@@ -190,9 +201,10 @@ Resend:
 - `POST /api/admin/refunds/:id/reconcile`
 - `GET|POST /api/whatsapp/webhook`; `POST /api/internal/nomba/webhook`
 
-JSON uses snake_case and integer `*_kobo` money. Every user mutation requires
-`Idempotency-Key`; omitting it is a `400`, while reusing a key with a different
-body is a `409`. The API uses `401` for unauthenticated requests, `404` for
+Transaction and checkout JSON use snake_case; account responses use their
+documented safe profile shape. Transaction money uses integer `*_kobo` fields.
+Selected mutations require `Idempotency-Key`; see `docs/API.md` for exact
+coverage. Reusing a key with a different body is a `409`. The API uses `401` for unauthenticated requests, `404` for
 non-party resource reads, `403` for missing capabilities, `409` for
 idempotency and transition conflicts, and `422` for validation errors.
 
@@ -248,8 +260,8 @@ The grant script assigns `ADMIN` out of band and writes an audit record. To revo
 - Row level security is enabled with an explicit permissive policy per table. Authorization is enforced in the service layer, so these policies exist to keep behaviour independent of table ownership rather than to add a second boundary. A permissive policy is only safe while this backend is the only database client, so do not add a direct-to-Supabase frontend before replacing them with per-user policies.
 - Integrated courier events and rider identity are not implemented. `INTEGRATED_COURIER` must remain unavailable.
 - Migrations through `010_rls_policies.sql` have been applied and verified against PostgreSQL 17, and the full registration to dispute-resolution path has been exercised over HTTP. Migrations 011 and 012 were added afterward and still need to be applied and verified in the target database before deployment. Anything behind a real provider—Nomba checkout and settlement, WhatsApp delivery, and Resend email—also remains unverified and requires live credentials.
-- Migration `011_condition_photos_and_checkout.sql` adds `photos_enabled`, the three `checkout_*` columns and the missing `verispon_escrow_bank` ledger account. Migration `012_whatsapp_last_inbound.sql` adds the timestamp used to enforce the WhatsApp 24-hour service window. Run `npm run db:migrate` against the target database before starting the API; readiness stays `503` until all twelve migrations are applied.
+- Migration `010a_verispon_escrow_bank_account.sql` adds the `verispon_escrow_bank` ledger enum value before migration 011 inserts its account row. Migration `011_condition_photos_and_checkout.sql` adds `photos_enabled` and the three `checkout_*` columns; `012_whatsapp_last_inbound.sql` adds the timestamp used to enforce the WhatsApp 24-hour service window. Run `npm run db:migrate` against the target database before starting the API; readiness stays `503` until all migrations are applied.
 - Every transaction is issued a checkout token at creation: 32 lowercase hex characters, fixed 24-hour deadline, never rotated and never extended. `GET /checkout/:token` is the only unauthenticated read in the API, it cannot mark a transaction paid, and it returns no counterparty name, reference, phone or address. A malformed token is a `404` and never reaches the database.
 - `photos_enabled` gates the move into `AWAITING_PAYMENT` on an `ITEM_BEFORE_TRANSACTION` upload. The flag is written once at creation by the server; a client can turn it on but cannot turn a gate off.
 - Cancelling a `FUNDED` transaction is a refund, not a withdrawal. Only the buyer may take that path, because a seller who could cancel a funded transaction would keep the principal without ever shipping. Evidence is sealed at `RELEASED` and `COMPLETED` — no upload and no removal.
-- `docs/` is a copy of the spec for the frontend repository (`apps/web/src/*`, a Next.js app), not this service. Several of its claims are false against this codebase — it says idempotency, the banking webhook, the WhatsApp webhook and auto-release do not exist, and all four are implemented here. Treat the code as the contract unless a specific change is being ported deliberately.
+- `docs/API.md` describes this Express service's current HTTP contract, and `docs/BACKEND.md` records architecture and design decisions. Source remains authoritative when implementation details change.

@@ -12,11 +12,18 @@ const createSchema = z.object({
   title: z.string().trim().min(3).max(140),
   description: z.string().max(2000).optional(),
   amount_kobo: z.number().int().positive().safe(),
+  initiator_role: z.enum(['BUYER', 'SELLER']),
   counterparty_reference: z.string().trim().min(1).max(32),
+  delivery: z.object({
+    method: z.enum(['SELLER_RIDER', 'INTEGRATED_COURIER', 'BUYER_ARRANGED']),
+    pickup_address: z.string().trim().min(1).max(500).optional(),
+    destination_address: z.string().trim().min(1).max(500).optional(),
+    delivery_window: z.string().trim().min(1).max(200).optional(),
+  }).strict().optional(),
   // Condition photos are opt-in and may be requested by either role; the flag
   // only ever turns the gate on, so a client cannot use it to relax one.
   photos_enabled: z.boolean().optional(),
-});
+}).strict();
 const listSchema = z.object({
   state: z.array(z.enum(TRANSACTION_STATES)).optional(),
   search: z.string().max(120).optional(),
@@ -65,7 +72,16 @@ export function createTransactionRouter(auth: AuthService, transactions: Postgre
         title: input.title,
         ...(input.description === undefined ? {} : { description: input.description }),
         amountKobo: input.amount_kobo,
+        initiatorRole: input.initiator_role,
         counterpartyReference: input.counterparty_reference,
+        ...(input.delivery === undefined ? {} : {
+          delivery: {
+            method: input.delivery.method,
+            ...(input.delivery.pickup_address === undefined ? {} : { pickup_address: input.delivery.pickup_address }),
+            ...(input.delivery.destination_address === undefined ? {} : { destination_address: input.delivery.destination_address }),
+            ...(input.delivery.delivery_window === undefined ? {} : { delivery_window: input.delivery.delivery_window }),
+          },
+        }),
         ...(input.photos_enabled === undefined ? {} : { photosEnabled: input.photos_enabled }),
       }, key);
       response.status(201).json(result);
@@ -130,8 +146,13 @@ export function createTransactionRouter(auth: AuthService, transactions: Postgre
       response.status(409).json({ error: { code: 'CONFLICT', message: error.message } });
       return;
     }
-    if (error instanceof Error && ['SELLER_ROLE_REQUIRED', 'COUNTERPARTY_NOT_FOUND'].includes(error.message)) {
-      response.status(error.message === 'COUNTERPARTY_NOT_FOUND' ? 404 : 403).json({ error: { code: error.message, message: error.message === 'COUNTERPARTY_NOT_FOUND' ? 'Resource not found' : 'A seller role is required' } });
+    if (error instanceof Error && ['INITIATOR_ROLE_REQUIRED', 'INITIATOR_NOT_VERIFIED', 'COUNTERPARTY_NOT_FOUND', 'DELIVERY_SELLER_ONLY'].includes(error.message)) {
+      const status = error.message === 'COUNTERPARTY_NOT_FOUND' ? 404 : error.message === 'INITIATOR_ROLE_REQUIRED' ? 403 : 422;
+      const message = error.message === 'COUNTERPARTY_NOT_FOUND' ? 'Resource not found'
+        : error.message === 'INITIATOR_ROLE_REQUIRED' ? 'The selected initiator role is not assigned to this account'
+        : error.message === 'INITIATOR_NOT_VERIFIED' ? 'Verify an email address or phone number before opening a transaction'
+        : 'Delivery details may only be supplied by a seller';
+      response.status(status).json({ error: { code: error.message, message } });
       return;
     }
     next(error);

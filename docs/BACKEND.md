@@ -1,7 +1,8 @@
 # Verispon Backend Architecture
 
-Status: design specification. Nothing in this document is implemented yet except
-where the "Today" column in the gaps table says otherwise.
+Status: architecture/design reference. Many design decisions are now implemented;
+use the route, service, repository, migration, and test source as the authority for
+current behavior. The API contract is machine-readable in `../openapi.yaml`.
 
 This is the server-side counterpart to the frontend rebuild. It specifies the
 PostgreSQL schema behind the existing repository seam, the escrow state machine
@@ -14,11 +15,12 @@ authorisation, the fee schedule, external integrations, and the admin surface.
 | --- | --- |
 | `API.md` | The wire contract: every route, request and response shape, error format |
 | `STATE_MACHINES.md` | The lifecycle, the transition map, dispute and evidence rules |
-| `WHATSAPP_BOT_PLAN.md` | The WhatsApp bridge, and what is honestly not built |
+| `WHATSAPP_BOT_PLAN.md` | WhatsApp product and integration design |
 
 Where this document and the code disagree, the code is right and this document is
-a bug. Every "today" claim below was checked against `apps/web/src`; §15 lists
-what changed most recently and which earlier claims were wrong.
+a bug. Earlier status and build-order sections may describe a superseded
+implementation plan; check `README.md` and `docs/API.md` for the current
+deployment and wire contract.
 
 ---
 
@@ -54,32 +56,28 @@ design choice appears to violate one, the principle wins.
 ## 2. Layering
 
 ```
-  HTTP routes  ──▶  services  ──▶  repositories (interfaces)
-  (Next route        (authz,            │
-   handlers)          orchestration,     ▼
-                      validation)   implementations
+  Express routes  ──▶  services  ──▶  repositories (interfaces)
+  (src/routes)        (authz,            │
+                      orchestration,     ▼
+                      validation)   PostgreSQL implementations
                                           │
                         ┌─────────────────┴─────────────────┐
                         ▼                                   ▼
-                 PostgresRepository              JsonRepository
-                 (production)                    (tests, local dev)
+                  PostgresDatabase                  provider adapters
+                  (transactions)              (payments, storage, messaging)
 ```
 
 | Layer | Location today | Responsibility |
 | --- | --- | --- |
-| Domain | `apps/web/src/domain/*` | Pure rules: states, transitions, fees, validation. No I/O. |
-| Services | `apps/web/src/server/services/*` (new) | Authorisation, orchestration, idempotency, outbox writes. |
-| Repositories | `apps/web/src/server/repositories/*` | Persistence contract and implementations. |
-| Adapters | `apps/web/src/server/adapters/*` (new) | Banking, WhatsApp, courier, object storage. |
-| Routes | `apps/web/src/app/api/*` | Parse, delegate, map errors to status codes. No business rules. |
+| Domain | `src/domain/*` | Pure rules: states, transitions, fees, validation. |
+| Services | `src/services/*` | Authorisation, orchestration, idempotency and outbox workflows. |
+| Repositories | `src/repositories/*` | Persistence interfaces and PostgreSQL implementations. |
+| Providers | `src/providers/*` | Payment, WhatsApp, and object-storage integrations. |
+| Routes | `src/routes/*` | Parse requests, delegate work, and map results to HTTP. |
 
 Routes must not contain business rules. A rule that only exists in a route is a
 rule the WhatsApp bridge does not have, and the bridge is a first-class client
 of the same engine.
-
-The legacy `apps/web/src/lib/postgres-store.ts` implements superseded interfaces
-and must be deleted, not extended. It is a dead module that reads as though
-PostgreSQL support already exists.
 
 ---
 
@@ -93,7 +91,7 @@ create type verification_channel as enum ('EMAIL', 'PHONE', 'BOTH');
 
 create table accounts (
   id              uuid primary key default gen_random_uuid(),
-  reference       text not null unique,          -- e.g. 'VSP-A-0002', human-facing
+  reference       text not null unique,          -- e.g. 'VSP-123456', human-facing
   name            text not null,
   email           citext not null unique,
   phone           text unique,                    -- E.164 digits, no leading '+'
@@ -138,7 +136,7 @@ create type delivery_method as enum ('SELLER_RIDER','INTEGRATED_COURIER','BUYER_
 
 create table transactions (
   id                 uuid primary key default gen_random_uuid(),
-  reference          text not null unique,      -- e.g. 'VSP-0007', quoted aloud in WhatsApp
+  reference          text not null unique,      -- e.g. 'VSP-654321', quoted aloud in WhatsApp
   title              text not null check (length(btrim(title)) between 4 and 120),
   description        text check (description is null or length(description) <= 1000),
 
@@ -245,9 +243,9 @@ either is a faithful translation.
 
 Four rules, each of which exists because breaking it causes a specific failure:
 
-1. **The token is not the public reference.** `VSP-0007` is sequential and
-   guessable; a link built from it lets anyone enumerate live deals. Generate with
-   `randomBytes(16)`, never from the reference sequence.
+1. **The token is not the public reference.** Public references are short and
+   must not be treated as secrets; the unguessable token is generated separately
+   with `randomBytes(16)`.
 2. **`checkout_expires_at` is written once and never updated.** A link that can be
    revived after it expired is a link that never really expired, and the buyer who
    was told to ask for a new one now has two.
@@ -390,7 +388,8 @@ create type ledger_account as enum (
   'refund_payable',         -- liability: refunded but not yet paid out
   'platform_equity',        -- equity: retained fees net of anything refunded
   'external_cash',          -- asset: the banking partner's settlement account
-  'payout_clearing'         -- asset: money sent to sellers or buyers, in flight
+  'payout_clearing',        -- asset: money sent to sellers or buyers, in flight
+  'verispon_escrow_bank'    -- asset: Verispon bank balance backing held principal
 );
 
 create table ledger_accounts (
@@ -511,10 +510,11 @@ create index outbox_pending_idx on outbox_events (available_at)
   where delivered_at is null;
 ```
 
-Every mutation endpoint accepts an `Idempotency-Key` header. A repeat with the
-same key and the same body hash replays the stored response; a repeat with a
-different body returns `409`. Retrying a payment or a release must not be able to
-double-post.
+The implementation uses `Idempotency-Key` on selected mutation endpoints. A
+repeat with the same key and body hash replays the stored response; a repeat with
+a different body returns `409`. Retrying a payment or a release must not be able
+to double-post. See §6.1 and `API.md` for the current route coverage; this
+mechanism is not yet applied to every account mutation or evidence deletion.
 
 `outbox_events` is written in the same transaction as the state change and the
 ledger postings. A worker drains it. Without it, a WhatsApp message is sent
@@ -777,21 +777,21 @@ being obvious.
 
 ### 6.1 Conventions
 
-- JSON bodies, `camelCase` on the wire **matching the domain types**. Not
-  `snake_case`: there is one casing, not two with a converter between them. SQL
-  columns are `snake_case` and the mapping lives inside the repository
-  implementation, below the API.
-- All money fields are integers named `*Kobo`. Never a float, never a formatted
-  string. The single exception is the create endpoint's `amount`, which is a
-  **string** because a human types it on a phone keypad; it is parsed server-side
-  and anything with more than two decimals is rejected rather than rounded.
+- Transaction and checkout JSON currently use `snake_case`; account responses
+  use the safe profile projection described in `API.md`. SQL columns use
+  `snake_case` as well.
+- Transaction money values are safe integers in kobo with `*_kobo` field names.
+  Frontends collecting Naira text must convert it at the UI boundary using
+  decimal-string arithmetic; create accepts `amount_kobo`.
 - All timestamps are ISO-8601 UTC with an explicit `Z`.
-- Errors are a flat `{ "error": string }`. No code, no field map. An unexpected
-  failure is logged server-side and reported generically, so an internal message
-  never leaks through the API.
-- Unauthenticated: `401`. Not a party: `404`. Engine-only transition requested:
-  `403`. Illegal transition: `409`. Validation: `400`.
-- **Idempotency-Key is specified but not implemented.** See §3.6.
+- Errors use `{ "error": { "code": string, "message": string } }`; validation
+  errors may include field details. Unexpected failures are logged and reported
+  generically.
+- Unauthenticated: `401`. Not a party: `404`. Missing role/capability: `403`.
+  Engine-only transition: `422`. Illegal transition: `409`. Validation: `422`.
+- `Idempotency-Key` is used on transaction, dispute, evidence-upload, and
+  provider mutation paths that use `idempotencyContext`; it is not applied to
+  every account mutation or evidence deletion.
 
 ### 6.2 Authentication
 
@@ -804,12 +804,11 @@ being obvious.
 | `POST` | `/api/auth/recover/verify` | Verify the code, set a new passcode |
 
 Sessions are a signed HMAC cookie (`verispon_session`, 7 days,
-`HttpOnly`, `SameSite=Lax`, `Secure` in production). The payload carries
-`accountId`, `issuedAt`, and `roles`; the account is re-read on every request so a
-revoked or deleted account stops working immediately without a revocation list.
-
-`roles` in the cookie is a rendering convenience and is **never** trusted for
-authorisation.
+`HttpOnly`, `SameSite` from `SESSION_SAME_SITE`, `Secure` in production or when
+`SameSite=None`). The payload carries
+`accountId` and `issuedAt`. The account and roles are re-read from the store on
+every request so a revoked or deleted account stops working immediately without
+a revocation list.
 
 `SESSION_SECRET` must be at least 32 characters. In production without it, every
 session is rejected — a misconfigured deployment fails closed.
@@ -829,17 +828,16 @@ session is rejected — a misconfigured deployment fails closed.
 | `GET`/`PUT`/`DELETE` | `/api/transactions/:id/evidence` | List, upload, remove evidence |
 | `POST` | `/api/transactions/:id/dispute` | Open a dispute |
 | `GET` | `/api/evidence/:transactionId/:filename` | Stream a stored file |
-| — | `/checkout/:token` | Buyer payment page. A page, not an API route |
+| `GET` | `/checkout/:token` | Public checkout JSON consumed by the frontend page |
 
-Two things this table used to get wrong, both now corrected in code and here:
+Two contract details that matter:
 
 - Evidence upload is **`PUT` with `multipart/form-data`**, not `POST` with JSON.
   Multipart because a browser file input produces it directly; base64 inflates
   every byte by a third, which the 50 MB submission limit cannot absorb.
-- There is **no `/dispute/response` route**. A seller answers a dispute by adding
-  evidence through the same evidence endpoint. A `POST` on `/evidence` also opens a
-  dispute, which predates `/dispute`; it is legacy, keep it working, and prefer
-  `/dispute` for its better refusal messages.
+- Dispute responses use `POST /api/transactions/:id/dispute/response`.
+  Evidence upload is `PUT`; dispute creation has its separate
+  `POST /api/transactions/:id/dispute` route.
 
 **`GET /api/transactions`**
 
@@ -856,9 +854,9 @@ seller_account_id = $1`.
 }
 ```
 
-`checkout.token` appears in this response. That is safe because the route is
-scoped to parties, and it is exactly why §3.3 forbids reusing this payload for
-anything wider.
+The list is a compact party-scoped projection and does not include checkout
+tokens. A token is returned only from party-authorized transaction creation and
+detail responses.
 
 **`POST /api/transactions`**
 
@@ -866,32 +864,35 @@ anything wider.
 {
   "title": "Black shoe, size 42",
   "description": "Genuine leather, worn twice.",
-  "amount": "20,000",
-  "counterpartyReference": "VSP-A-0001",
-  "photosEnabled": true,
+  "amount_kobo": 2000000,
+  "initiator_role": "BUYER",
+  "counterparty_reference": "VSP-123456",
+  "photos_enabled": true,
   "delivery": {
     "method": "SELLER_RIDER",
-    "pickupAddress": "University of Lagos",
-    "destinationAddress": "14 Glover Road, Lagos",
-    "deliveryWindow": "Tuesday morning"
+    "pickup_address": "University of Lagos",
+    "destination_address": "14 Glover Road, Lagos",
+    "delivery_window": "Tuesday morning"
   }
 }
 ```
 
-`photosEnabled` is optional and defaults to `false`. It turns on the condition-photo
+`initiator_role` is required and must match one of the caller's stored roles.
+The selected side is recorded for this specific transaction, including accounts
+that hold both roles. The counterparty must hold the opposite role and be
+verified. `amount_kobo` is a positive, safe integer.
+
+`photos_enabled` is optional and defaults to `false`. It turns on the condition-photo
 pair described in §6.3: the before photo then gates the transition into
 `AWAITING_PAYMENT`, and the after photo is prompted at `receipt`. It is accepted
 from **either** role, because either side may be the one documenting the item, and
 it names no counterparty field — the flag is about the transaction, not the parties.
-The `delivery` object remains seller-only; a buyer sending one is ignored, not
-rejected, so a shared form does not fail for a dual-role account.
+The `delivery` object is seller-only; a buyer sending one is rejected. Seller
+delivery details are persisted and appear on authenticated transaction detail.
 
-**Either side may open a transaction, and the roles come from the account, not the
-request.** A `SELLER` opening one is recorded as its seller; a `BUYER` opening one
-is recorded as its buyer. An account holding both roles opens as the **buyer**,
-because it is the side asking for goods and the side whose money will be held. The
-repository decides this from `initiator.roles`; the client sends no party id and
-cannot choose.
+**Either side may open a transaction.** The caller explicitly selects their
+initiator role; the server verifies it and assigns buyer/seller identities from
+the caller and eligible counterparty, never from submitted account IDs.
 
 This is the single most important thing to get right in the implementation, so the
 reasoning is explicit. The deal runs the same way round either way — the buyer
@@ -907,10 +908,8 @@ Consequences the service must preserve:
   agreed to be on it.
 - The counterparty cannot be the session account, and the **initiator** must be
   verified on at least one channel.
-- **`delivery` is read only when the initiator is a seller.** A buyer has not
-  agreed a pickup or a window, so their delivery input is dropped rather than
-  rejected — and definitely not recorded, which would put words in the seller's
-  mouth. Rejecting it would teach buyers that the field exists and then refuse it.
+- **`delivery` is accepted only when the initiator is a seller.** A buyer has not
+  agreed a pickup or a window; the backend rejects buyer-supplied delivery input.
 - Response `201` with the created record, including its `checkout` link. Fees are
   computed server-side and frozen onto the row; a client sending `buyerFeeKobo` is
   ignored.
@@ -919,23 +918,27 @@ Consequences the service must preserve:
 
 **`GET /api/transactions/:id`**
 
-Accepts a uuid or a public reference. Returns `404` when the account is not a
-party. A party sees:
+`:id` must be a UUID (not a public reference). Returns `404` when the account is
+not a party. A party sees a direct projection; money and response keys use the
+current snake_case transaction contract:
 
 ```json
 {
   "id": "…",
-  "reference": "VSP-0007",
+  "reference": "VSP-654321",
   "state": "BUYER_INSPECTION",
-  "counterparty": { "id": "…", "reference": "VSP-A-0002", "name": "Kola Studio", "verified": true },
-  "viewerRole": "seller",
-  "fees": { "amountKobo": 125000000, "buyerFeeKobo": 2500000, "sellerFeeKobo": 1250000, "buyerTotalKobo": 127500000, "sellerNetKobo": 123750000 },
-  "delivery": { "method": "SELLER_RIDER", "riderVerifiedAt": "…", "events": [ { "type": "DELIVERED", "at": "…" } ] },
-  "checkout": { "token": "…", "expiresAt": "…", "openedAt": "…" },
+  "role": "seller",
+  "amount_kobo": 125000000,
+  "counterparty": { "id": "…", "reference": "VSP-123456", "name": "Kola Studio", "verified": true },
+  "fees": { "buyer_fee_kobo": 2500000, "seller_fee_kobo": 1250000, "buyer_total_kobo": 127500000, "seller_net_kobo": 123750000 },
+  "delivery": { "method": "SELLER_RIDER", "rider_verified": true, "events": [ { "type": "DELIVERED", "at": "…" } ] },
+  "checkout": { "token": "…", "url": "/checkout/…", "expires_at": "…", "opened_at": "…" },
   "evidence": [ /* … */ ],
   "dispute": null,
   "timeline": [ { "state": "…", "at": "…", "actor": "system" } ],
-  "actions": [ { "id": "CONFIRM_RECEIPT", "to": "RELEASED", "label": "…" } ]
+  "actions": [ { "id": "CONFIRM_RECEIPT", "to": "RELEASED", "label": "…" } ],
+  "created_at": "…",
+  "updated_at": "…"
 }
 ```
 
@@ -1068,10 +1071,11 @@ with nothing held gets `"There is nothing to dispute here…"`.
 
 ### 6.4 The payment link page
 
-`GET /checkout/:token` is a **page**, not an API route: public, `noindex`, and
-readable with no account, because the buyer may be paying for the first time. It
-renders the item, the fee breakdown and total payable, what the money is protected
-by, the delivery details if a seller supplied any, and a countdown.
+`GET /checkout/:token` is a public JSON route used by the frontend checkout page.
+It is `noindex` and `no-store`, and needs no account because the buyer may be
+paying for the first time. It returns the item, fee breakdown, total payable,
+availability, and only limited delivery information. It omits party identity,
+contact details, and pickup/destination addresses.
 
 It cannot mark a transaction `FUNDED`. See §3.3.
 
@@ -1084,21 +1088,17 @@ It cannot mark a transaction `FUNDED`. See §3.3.
 The first successful render stamps `checkout_opened_at`. It is idempotent and never
 touches the state machine.
 
-### 6.5 Endpoints that do not exist yet
+### 6.5 Endpoints not currently exposed
 
 | Endpoint | Purpose | Blocker |
 | --- | --- | --- |
-| `POST /api/internal/payments/confirm` | Banking partner webhook | Adapter needed. **Highest priority: nothing makes the escrow real without it** |
-| `POST /api/internal/payouts/settle` | Payout settlement webhook | Adapter needed |
 | `POST /api/internal/deliveries/events` | Rider or courier tracking event | Rider identity model |
-| `POST /api/internal/disputes/:id/resolve` | Admin resolution | Admin authz |
-| `GET`/`POST` | `/api/whatsapp` | Meta webhook. **The route does not exist** — see §8.2 |
-| `GET`/`POST` | `/api/admin/*` | Console, capabilities, audit search |
-| any mutation + `Idempotency-Key` | Replay protection | Table and middleware; see §3.6 |
+| frontend server-side repository adapter | Replace frontend JSON-backed reads | Frontend repository integration |
 
-These are internal: authenticated by a shared secret plus an allowlisted source
-IP, never by a session cookie. A webhook signature that is not verified is a
-public write endpoint with money attached.
+Admin, WhatsApp, Nomba payment and payout endpoints are implemented in this
+backend source. Their actual production operation still depends on deployment
+credentials and provider configuration; a route existing does not prove that
+the provider is configured to call it.
 
 ---
 
@@ -1210,38 +1210,12 @@ Collapsing the two would let the UI claim a payout that failed.
 
 ### 8.2 WhatsApp
 
-**The inbound route does not exist.** There is no `src/app/api/whatsapp/route.ts`,
-so Meta cannot reach Verispon today, and `WHATSAPP_BOT_PLAN.md` previously listed it
-as Done. What exists in `src/lib/` is the machinery around it: payload parsing and
-signature verification (`whatsapp-webhook.ts`), the outbound sender
-(`meta-whatsapp.ts`), env config (`meta-config.ts`), and file-backed session and
-escrow stores. `lib/escrow-transactions.ts`, also listed as Done, does not exist.
-
-`lib/whatsapp-bot.ts` is **not** an integration. It is a ten-step keyword matcher
-(`"dispatch"`, `"photos uploaded"`, `"item received in good condition"`) with its
-own `step` field, its own `buyerDeliveryConfirmed` / `sellerDeliveryConfirmed`
-booleans, and no relationship to `TransactionRecord`. It writes to
-`window.localStorage` behind a `typeof window` guard, so a server invocation
-persists nothing. Its notion of "released" is not `RELEASED` and does not post
-anything.
-
-When it is built:
-
-- **The webhook route binds the existing pieces and nothing new.** Parse, verify
-  the signature, dedupe on `wamid`, look up the session, call a service, reply.
-- **Commands map to the services the web routes call**, not to raw state changes.
-  "Confirm" from WhatsApp is the same call as `POST /transition { to: "RELEASED" }`,
-  including the same authorisation and the same engine-only refusals. A WhatsApp
-  command that can do something the dashboard cannot is a privilege escalation
-  path.
-- **Send the payment link, not a reference.** Once the link exists (§3.3), the
-  outbound message is the one artefact that makes the bot useful: the buyer clicks
-  `/checkout/<token>` and needs no account.
-- Outbound messages are written to the outbox in the same transaction as the
-  business event and sent by a worker. Never inline — a failing provider must not
-  roll back a financial transaction that already happened.
-- Consent and opt-out state is stored, and a stop message is honoured immediately
-  and permanently.
+The Express backend implements `GET` and `POST /api/whatsapp/webhook`. GET handles
+Meta verification; POST verifies the request signature, deduplicates incoming
+message IDs, and delegates supported commands to backend services. Outbound
+notifications use the outbox worker. Production use still requires valid Meta
+credentials and webhook registration; implementation in source alone does not
+mean the integration is live.
 
 ### 8.3 Courier
 
@@ -1320,39 +1294,32 @@ reconciliation back from the partner.
 
 ---
 
-## 11. What exists today
+## 11. What exists in this backend
 
-Verified against `apps/web/src`, not from memory.
+Verified against `src/`, migrations, and tests. Provider deployment/configuration
+is a separate operational question.
 
 | Capability | State |
 | --- | --- |
-| Domain model, transitions, fees, validation | Complete, unit tested |
-| Repository interfaces | Complete |
-| JSON repository | Complete, file-backed |
-| Auth register/login/logout/recover | Working, in-process throttles |
-| Transactions list/create/read/transition | Working |
-| **Either side may open a transaction**, roles derived from the account | Working |
-| **Delivery details at creation, seller only** | Working |
-| **Payment link issued at creation, 24h expiry** | Working (`domain/checkout.ts`) |
-| **Buyer checkout page `/checkout/:token`**, public, noindex | Working |
-| **Escrow account config** | Working; **not set in any environment** |
-| Evidence upload, list, remove | Working, local disk |
-| Dispute open | Working, two routes (one legacy) |
-| Dispute resolve | Repository method only, no route |
-| Delivery methods and tracking events | Modelled; no write route |
-| Dashboard UI | Rebuilt and verified |
-| PostgreSQL schema | Not implemented |
-| Ledger | Not implemented |
-| Object storage | Not implemented |
-| Banking adapter | Not implemented |
-| WhatsApp webhook route | **Not implemented — the file does not exist** |
-| WhatsApp bot logic | Keyword matcher only; not an integration |
-| Courier integration | Modelled, unavailable |
-| Admin console | Not implemented |
-| Middleware route guard | Not implemented |
-| Auto-release worker | Not implemented |
-| Distributed throttling | Not implemented |
-| Idempotency keys | **Not implemented** |
+| Domain states, transitions, money, and ledger posting rules | Implemented and tested |
+| PostgreSQL schema and migrations | Implemented; deployment reports readiness separately |
+| Account registration, login, sessions, recovery, verification | Implemented |
+| Transaction list/create/read and transitions | Implemented; transaction creation is role-selected per request and checked against stored roles |
+| Seller-supplied delivery fields at creation | Implemented; tracking-event write endpoint is not exposed |
+| Checkout token and public checkout JSON | Implemented; token is party-scoped in authenticated details and not returned publicly |
+| Evidence upload/list/delete/download | Implemented through private Cloudinary storage when configured |
+| Disputes, seller responses, and admin resolution | Implemented |
+| Ledger, payment intent, Nomba webhook and payout settlement handling | Implemented in source; production readiness depends on provider setup and live configuration |
+| WhatsApp webhook and outbox notifications | Implemented in source; production readiness depends on Meta configuration |
+| Admin routes and capabilities | Implemented; admin UI is a separate frontend concern |
+| Worker process for outbox, payments, payouts, and scheduled releases | Implemented; requires a running worker deployment |
+| Distributed throttling | Not implemented; current rate-limit state is process-local |
+| Delivery tracking-event write API / courier integration | Not implemented |
+| Frontend server-side adapter replacing local JSON reads | Not implemented in this backend repository |
+
+**Current live check (2026-10-08):** `/health` returns `200 {"status":"ok"}`.
+`/health/ready` returns `503 {"status":"not_ready","reason":"database_unavailable"}`.
+The service is therefore not ready for application traffic.
 
 ---
 
@@ -1467,23 +1434,19 @@ incorrectly before this revision.
 1. **The payment link did not appear anywhere in this document.** It is now the
    entry point of the whole funnel: created in step 1, rendered in step 5, and the
    only thing a WhatsApp message can usefully carry. §3.3 is new.
-2. **The create endpoint was documented as seller-only**, with the buyer resolved
-   from the reference and `amount_kobo` on the wire. Either side may now open a
-   transaction, the roles are derived from the initiator's account, `amount` is a
-   string, and `delivery` is accepted from sellers only. §6.3 is corrected.
-3. **`POST /api/transactions/:id/dispute/response` does not exist.** Evidence upload
-   is `PUT` with `multipart/form-data`; there is no separate dispute-response route.
-   §6.3 and `API.md` §6 are corrected.
-4. **`Idempotency-Key` is specified but not implemented.** A repeated `POST
-   /api/transactions` creates a second transaction today. Flagged in §6.1 and §6.5
-   rather than quietly presented as working.
-5. **`/api/whatsapp` was listed as Done.** It does not exist, and neither does
-   `lib/escrow-transactions.ts`. §8.2 and `API.md` §8 say so plainly.
-6. Reference formats were given as `VSP-4821` for both accounts and transactions.
-   Accounts are `VSP-A-0002`, transactions `VSP-0007`, disputes `DSP-0003`.
-7. Errors were documented as a nested `{ error: { code, message, fields } }` object
-   and validation as `422`. Both are wrong: the body is a flat `{ error: string }`
-   and validation is `400`. See `API.md` §1.4 for the real mapping.
+2. **The create endpoint accepts either side**, with an explicit
+   `initiator_role` checked against stored account roles, `amount_kobo` on the
+   wire, and `delivery` accepted from sellers only. §6.3 and `API.md` §6 are
+   corrected.
+3. Dispute response has a separate endpoint. Evidence upload is `PUT` with
+   `multipart/form-data`; see §6.3 and `API.md` §6.
+4. Idempotency is implemented on selected mutation routes; it is not a blanket
+   guarantee for every mutation. See §6.1 and `API.md` for scope.
+5. The WhatsApp webhook is implemented in the Express backend; production use
+   still depends on Meta configuration and webhook registration. See §8.2.
+6. Public account and transaction references use random `VSP-` plus six digits.
+7. Errors use a nested `{ error: { code, message } }` object and validation is
+   `422`. See `API.md` §1.4 for the route-level mapping.
 8. **Three open decisions are now closed by the business owner.** The buyer fee is
    unrefundable and the principal is refunded on cancellation, with the boundary
    stated explicitly: only pre-dispatch cancellation refunds, and `DELIVERY_FAILED`

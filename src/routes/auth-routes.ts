@@ -4,6 +4,7 @@ import { clearSession, issueSession } from '../auth/session.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireSameOrigin } from '../middleware/same-origin.js';
 import { AuthService, InvalidCredentialsError, RateLimitError } from '../services/auth-service.js';
+import type { Account } from '../repositories/account-repository.js';
 
 const registerSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -19,8 +20,18 @@ const consentSchema = z.object({ consent: z.literal(true) });
 const verificationSchema = z.object({ channel: z.enum(['EMAIL', 'PHONE']) });
 const verifyChannelSchema = z.object({ channel: z.enum(['EMAIL', 'PHONE']), code: z.string().regex(/^\d{6}$/) });
 
-function safeAccount(account: { id: string; reference: string; name: string; email: string; phone: string | null; roles: string[] }) {
-  return { id: account.id, reference: account.reference, name: account.name, email: account.email, phone: account.phone, roles: account.roles };
+function safeAccount(account: Account) {
+  return {
+    id: account.id,
+    reference: account.reference,
+    name: account.name,
+    email: account.email,
+    phone: account.phone,
+    roles: account.roles,
+    capabilities: account.capabilities,
+    email_verified_at: account.emailVerifiedAt?.toISOString() ?? null,
+    phone_verified_at: account.phoneVerifiedAt?.toISOString() ?? null,
+  };
 }
 
 export function createAuthRouter(auth: AuthService) {
@@ -104,8 +115,13 @@ export function createAuthRouter(auth: AuthService) {
     } catch (error) { next(error); }
   });
 
-  router.get('/me', requireAuth(auth), (request, response) => {
-    response.status(200).json({ account: request.account });
+  router.get('/me', requireAuth(auth), async (request, response) => {
+    const account = await auth.accountById(request.account!.id);
+    if (!account || account.frozenAt) {
+      response.status(401).json({ error: { code: 'UNAUTHENTICATED', message: 'Authentication required' } });
+      return;
+    }
+    response.status(200).json({ account: safeAccount(account) });
   });
 
   router.use((error: unknown, _request: unknown, response: import('express').Response, next: import('express').NextFunction) => {

@@ -11,7 +11,8 @@ create type transaction_state as enum (
 create type delivery_method as enum ('SELLER_RIDER', 'INTEGRATED_COURIER', 'BUYER_ARRANGED');
 create type ledger_account as enum (
   'escrow_cash', 'buyer_fee_revenue', 'seller_fee_revenue', 'seller_payable',
-  'refund_payable', 'platform_equity', 'external_cash', 'payout_clearing'
+  'refund_payable', 'platform_equity', 'external_cash', 'payout_clearing',
+  'verispon_escrow_bank'
 );
 create type evidence_type as enum (
   'ITEM_BEFORE_TRANSACTION', 'ITEM_PACKAGING', 'ITEM_HANDOVER', 'ITEM_SHIPMENT',

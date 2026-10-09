@@ -1,0 +1,731 @@
+openapi: 3.1.0
+info:
+  title: Verispon Backend API
+  version: 1.0.0
+  description: >
+    Frontend-facing Express API contract. Amounts are integer kobo. Protected
+    routes use the verispon_session cookie. See API.md for route behavior and
+    authentication details.
+servers:
+  - url: https://verisponbackend.onrender.com
+tags:
+  - name: Health
+  - name: Authentication
+  - name: Transactions
+  - name: Evidence
+  - name: Checkout
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Process liveness
+      responses:
+        "200":
+          description: The process can answer HTTP; dependencies are not checked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { const: ok }
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Dependency and migration readiness
+      responses:
+        "200":
+          description: Database, required migrations, and object-storage configuration are ready.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { const: ready }
+        "503":
+          description: Not ready. The reason is safe to expose and contains no credentials.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, reason]
+                properties:
+                  status: { const: not_ready }
+                  reason:
+                    type: string
+                    enum:
+                      - database_not_configured
+                      - database_unavailable
+                      - database_migrations_incomplete
+                      - object_storage_not_configured
+  /api/auth/register:
+    post:
+      tags: [Authentication]
+      summary: Register and start a session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, email, passcode]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 120 }
+                email: { type: string, format: email }
+                phone: { type: string, pattern: "^\\+?[1-9][0-9]{7,14}$" }
+                passcode: { type: string, pattern: "^[0-9]{6}$" }
+                roles:
+                  type: array
+                  minItems: 1
+                  maxItems: 2
+                  uniqueItems: true
+                  items: { type: string, enum: [BUYER, SELLER] }
+      responses:
+        "201":
+          description: Account created; sets the verispon_session cookie.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountResponse" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+        "409": { $ref: "#/components/responses/ConflictError" }
+  /api/auth/login:
+    post:
+      tags: [Authentication]
+      summary: Sign in and start a session
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [identifier, passcode]
+              properties:
+                identifier: { type: string, minLength: 3, maxLength: 254 }
+                passcode: { type: string, pattern: "^[0-9]{6}$" }
+      responses:
+        "200":
+          description: Signed in; sets the verispon_session cookie.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountResponse" }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /api/auth/logout:
+    post:
+      tags: [Authentication]
+      summary: Clear the session cookie
+      responses:
+        "204": { description: Session cookie cleared. }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/auth/recover:
+    post:
+      tags: [Authentication]
+      summary: Request passcode recovery
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [identifier]
+              properties:
+                identifier: { type: string, minLength: 3, maxLength: 254 }
+      responses:
+        "202":
+          description: Generic response that does not reveal whether an account exists.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  message: { type: string }
+        "429": { $ref: "#/components/responses/Error" }
+  /api/auth/recover/verify:
+    post:
+      tags: [Authentication]
+      summary: Verify a recovery code and set a new passcode
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [identifier, code, new_passcode]
+              properties:
+                identifier: { type: string, minLength: 3, maxLength: 254 }
+                code: { type: string, pattern: "^[0-9]{6}$" }
+                new_passcode: { type: string, pattern: "^[0-9]{6}$" }
+      responses:
+        "200":
+          description: Recovery succeeded; issues a new session cookie.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountResponse" }
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/auth/me:
+    get:
+      tags: [Authentication]
+      summary: Read the current safe account profile
+      security: [{ SessionCookie: [] }]
+      responses:
+        "200":
+          description: Account fields safe for the signed-in user.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccountResponse" }
+        "401": { $ref: "#/components/responses/Error" }
+  /api/transactions:
+    get:
+      tags: [Transactions]
+      summary: List transactions for the current account
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: query
+          name: state
+          description: Repeat to filter by more than one state.
+          schema: { type: array, items: { $ref: "#/components/schemas/TransactionState" } }
+          style: form
+          explode: true
+        - in: query
+          name: search
+          schema: { type: string, maxLength: 120 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Compact party-scoped list, sorted by updated_at descending.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transactions, total]
+                properties:
+                  transactions:
+                    type: array
+                    items: { $ref: "#/components/schemas/TransactionListItem" }
+                  total: { type: integer, minimum: 0 }
+        "401": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [Transactions]
+      summary: Create a transaction as buyer or seller
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [title, amount_kobo, initiator_role, counterparty_reference]
+              properties:
+                title: { type: string, minLength: 3, maxLength: 140 }
+                description: { type: string, maxLength: 2000 }
+                amount_kobo: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                initiator_role: { type: string, enum: [BUYER, SELLER] }
+                counterparty_reference: { type: string, minLength: 1, maxLength: 32 }
+                photos_enabled: { type: boolean, default: false }
+                delivery: { $ref: "#/components/schemas/DeliveryInput" }
+      responses:
+        "201":
+          description: Created transaction projection, including checkout capability for the caller.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransactionCreated" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/transactions/{id}:
+    get:
+      tags: [Transactions]
+      summary: Read a transaction available to the caller
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Party-scoped detail projection, including persisted delivery event history.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransactionDetail" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/transactions/{id}/transition:
+    post:
+      tags: [Transactions]
+      summary: Request a client-allowed state transition
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [to]
+              properties:
+                to: { $ref: "#/components/schemas/TransactionState" }
+                note: { type: string, maxLength: 1000 }
+      responses:
+        "200": { description: Transaction state changed. }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/transactions/{id}/dispute:
+    post:
+      tags: [Transactions]
+      summary: Open a dispute as the buyer
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason, summary]
+              properties:
+                reason:
+                  type: string
+                  enum: [ITEM_NOT_AS_DESCRIBED, ITEM_NOT_RECEIVED, ITEM_DAMAGED, PAYMENT_PROBLEM, DELIVERY_PROBLEM, OTHER]
+                summary: { type: string, minLength: 20, maxLength: 2000 }
+      responses:
+        "201": { description: Dispute opened. }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/transactions/{id}/dispute/response:
+    post:
+      tags: [Transactions]
+      summary: Add the seller's response to an open dispute
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [summary]
+              properties:
+                summary: { type: string, minLength: 20, maxLength: 2000 }
+      responses:
+        "201": { description: Dispute response added. }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/transactions/{id}/evidence:
+    get:
+      tags: [Evidence]
+      summary: List evidence for a party
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Evidence metadata and expected stage.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [evidence, expected_stage]
+                properties:
+                  evidence:
+                    type: array
+                    items: { $ref: "#/components/schemas/EvidenceItem" }
+                  expected_stage: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [Evidence]
+      summary: Upload evidence files
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [files, type]
+              properties:
+                files:
+                  type: array
+                  minItems: 1
+                  maxItems: 5
+                  items: { type: string, format: binary }
+                type: { $ref: "#/components/schemas/EvidenceType" }
+                description: { type: string, maxLength: 1000 }
+      responses:
+        "201":
+          description: Uploaded evidence IDs and authenticated download URLs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [evidence]
+                properties:
+                  evidence:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, url]
+                      properties:
+                        id: { type: string, format: uuid }
+                        url: { type: string }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+    delete:
+      tags: [Evidence]
+      summary: Remove evidence uploaded by the caller before the evidence set is sealed
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: query
+          name: evidenceId
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204": { description: Evidence removed. }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/evidence/{transactionId}/{file}:
+    get:
+      tags: [Evidence]
+      summary: Stream evidence after checking party access
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - in: path
+          name: transactionId
+          required: true
+          schema: { type: string, format: uuid }
+        - in: path
+          name: file
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Evidence bytes; response is private and not cacheable.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /checkout/{token}:
+    get:
+      tags: [Checkout]
+      summary: Read public checkout data using its bearer token
+      security: []
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+      responses:
+        "200":
+          description: Privacy-limited checkout JSON. noindex and no-store headers are set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reference, title, availability, expires_at, amount_kobo, buyer_fee_kobo, buyer_total_kobo]
+                properties:
+                  reference: { type: string }
+                  title: { type: string }
+                  description: { type: [string, "null"] }
+                  availability: { type: string, enum: [open, expired, paid, closed] }
+                  expires_at: { type: [string, "null"], format: date-time }
+                  amount_kobo: { type: integer }
+                  buyer_fee_kobo: { type: integer }
+                  buyer_total_kobo: { type: integer }
+                  delivery:
+                    oneOf:
+                      - type: "null"
+                      - type: object
+                        required: [method, delivery_window]
+                        properties:
+                          method: { type: string }
+                          delivery_window: { type: [string, "null"] }
+        "404": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: verispon_session
+  parameters:
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 200 }
+  schemas:
+    AccountResponse:
+      type: object
+      required: [account]
+      properties:
+        account:
+          type: object
+          required: [id, reference, name, email, phone, roles, capabilities, email_verified_at, phone_verified_at]
+          properties:
+            id: { type: string, format: uuid }
+            reference: { type: string }
+            name: { type: string }
+            email: { type: string, format: email }
+            phone: { type: [string, "null"], description: Digits only, no leading plus. }
+            roles:
+              type: array
+              items: { type: string, enum: [BUYER, SELLER, ADMIN] }
+            capabilities:
+              type: array
+              items: { type: string }
+            email_verified_at: { type: [string, "null"], format: date-time }
+            phone_verified_at: { type: [string, "null"], format: date-time }
+    TransactionState:
+      type: string
+      enum: [CREATED, AWAITING_BUYER_VERIFICATION, AWAITING_PAYMENT, FUNDED, SELLER_PROCESSING, SHIPPED, DELIVERED, BUYER_INSPECTION, RELEASED, COMPLETED, CANCELLED, DELIVERY_FAILED, RETURN_IN_PROGRESS, DISPUTED, UNDER_REVIEW, REFUNDED, PARTIALLY_REFUNDED]
+    TransactionListItem:
+      type: object
+      required: [id, reference, title, state, role, counterparty_name, amount_kobo, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        reference: { type: string }
+        title: { type: string }
+        state: { $ref: "#/components/schemas/TransactionState" }
+        role: { type: string, enum: [buyer, seller] }
+        counterparty_name: { type: string }
+        amount_kobo: { type: integer }
+        buyer_fee_kobo: { type: integer }
+        seller_fee_kobo: { type: integer }
+        buyer_total_kobo: { type: integer }
+        seller_net_kobo: { type: integer }
+        delivery_method: { type: [string, "null"] }
+        delivery_outcome: { type: [string, "null"] }
+        actions:
+          type: array
+          items:
+            type: object
+            required: [id, to, label]
+            properties:
+              id: { type: string }
+              to: { $ref: "#/components/schemas/TransactionState" }
+              label: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    TransactionCreated:
+      type: object
+      required: [id, reference, title, state, amount_kobo, photos_enabled, delivery, checkout, fees, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        reference: { type: string }
+        title: { type: string }
+        description: { type: [string, "null"] }
+        state: { $ref: "#/components/schemas/TransactionState" }
+        amount_kobo: { type: integer }
+        photos_enabled: { type: boolean }
+        delivery:
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/Delivery"
+        checkout:
+          type: object
+          required: [token, expires_at]
+          properties:
+            token: { type: string, pattern: "^[0-9a-f]{32}$" }
+            expires_at: { type: string, format: date-time }
+        fees:
+          type: object
+          required: [buyer_fee_kobo, seller_fee_kobo, buyer_total_kobo, seller_net_kobo]
+          properties:
+            buyer_fee_kobo: { type: integer }
+            seller_fee_kobo: { type: integer }
+            buyer_total_kobo: { type: integer }
+            seller_net_kobo: { type: integer }
+        created_at: { type: string, format: date-time }
+    TransactionDetail:
+      type: object
+      required: [id, reference, title, description, state, counterparty, role, amount_kobo, photos_enabled, checkout, fees, payment, delivery, evidence, dispute, timeline, actions, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        reference: { type: string }
+        title: { type: string }
+        description: { type: [string, "null"] }
+        state: { $ref: "#/components/schemas/TransactionState" }
+        role: { type: string, enum: [buyer, seller] }
+        amount_kobo: { type: integer }
+        photos_enabled: { type: boolean }
+        counterparty:
+          type: object
+          required: [id, reference, name, verified]
+          properties:
+            id: { type: string, format: uuid }
+            reference: { type: string }
+            name: { type: string }
+            verified: { type: boolean }
+        checkout:
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [token, url, expires_at, opened_at]
+              properties:
+                token: { type: string, pattern: "^[0-9a-f]{32}$" }
+                url: { type: string }
+                expires_at: { type: [string, "null"], format: date-time }
+                opened_at: { type: [string, "null"], format: date-time }
+        fees: { type: object }
+        payment:
+          oneOf:
+            - type: "null"
+            - type: object
+        delivery: { $ref: "#/components/schemas/DeliveryDetail" }
+        evidence:
+          type: array
+          items: { $ref: "#/components/schemas/EvidenceItem" }
+        dispute:
+          oneOf:
+            - type: "null"
+            - type: object
+        timeline:
+          type: array
+          items: { type: object }
+        actions:
+          type: array
+          items: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Delivery:
+      type: object
+      required: [method, pickup_address, destination_address, delivery_window]
+      properties:
+        method: { type: string, enum: [SELLER_RIDER, INTEGRATED_COURIER, BUYER_ARRANGED] }
+        pickup_address: { type: [string, "null"] }
+        destination_address: { type: [string, "null"] }
+        delivery_window: { type: [string, "null"] }
+    DeliveryDetail:
+      type: object
+      required: [method, rider_name, rider_reference, rider_verified, pickup_address, destination_address, delivery_window, delivery_fees_kobo, outcome, failure_reason, events]
+      properties:
+        method: { type: [string, "null"] }
+        rider_name: { type: [string, "null"] }
+        rider_reference: { type: [string, "null"] }
+        rider_verified: { type: boolean }
+        pickup_address: { type: [string, "null"] }
+        destination_address: { type: [string, "null"] }
+        delivery_window: { type: [string, "null"] }
+        delivery_fees_kobo: { type: [integer, "null"] }
+        outcome: { type: [string, "null"] }
+        failure_reason: { type: [string, "null"] }
+        events:
+          type: array
+          items: { type: object }
+    EvidenceItem:
+      type: object
+      required: [id, type, stage, uploader_name, content_type, bytes, description, created_at, url]
+      properties:
+        id: { type: string, format: uuid }
+        type: { $ref: "#/components/schemas/EvidenceType" }
+        stage: { type: string }
+        uploader_name: { type: string }
+        content_type: { type: string }
+        bytes: { type: integer }
+        description: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        url: { type: string }
+    DeliveryInput:
+      type: object
+      additionalProperties: false
+      required: [method]
+      properties:
+        method: { type: string, enum: [SELLER_RIDER, INTEGRATED_COURIER, BUYER_ARRANGED] }
+        pickup_address: { type: string, minLength: 1, maxLength: 500 }
+        destination_address: { type: string, minLength: 1, maxLength: 500 }
+        delivery_window: { type: string, minLength: 1, maxLength: 200 }
+    EvidenceType:
+      type: string
+      enum: [ITEM_BEFORE_TRANSACTION, ITEM_PACKAGING, ITEM_HANDOVER, ITEM_SHIPMENT, DELIVERY, ITEM_RECEIVED, ITEM_DAMAGED, RECEIPT, DOCUMENT, OTHER]
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            fields:
+              type: array
+              items:
+                type: object
+                required: [path, message]
+                properties:
+                  path: { type: string }
+                  message: { type: string }
+  responses:
+    Error:
+      description: Request failed.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ValidationError:
+      description: Request validation failed.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

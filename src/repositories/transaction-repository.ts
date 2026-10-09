@@ -3,6 +3,7 @@ import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { calculateFees, koboToJson, parseKobo } from '../domain/money.js';
 import { allowedTransitions, ENGINE_ONLY_STATES, type TransactionState } from '../domain/escrow.js';
 import { checkoutExpiresAt, newCheckoutToken } from '../domain/checkout.js';
+import { assignTransactionParties } from '../domain/transaction-parties.js';
 import { beginIdempotentTransaction, type IdempotencyContext } from '../db/idempotency.js';
 
 export interface TransactionListItem {
@@ -13,6 +14,14 @@ export interface TransactionListItem {
   role: 'buyer' | 'seller';
   counterparty_name: string;
   amount_kobo: number;
+  buyer_fee_kobo: number;
+  seller_fee_kobo: number;
+  buyer_total_kobo: number;
+  seller_net_kobo: number;
+  delivery_method: string | null;
+  delivery_outcome: string | null;
+  actions: Array<{ id: string; to: TransactionState; label: string }>;
+  created_at: string;
   updated_at: string;
 }
 
@@ -36,8 +45,15 @@ interface TransactionRow extends QueryResultRow {
   seller_net_kobo: string;
   state: TransactionState;
   delivery_method: string | null;
+  rider_name: string | null;
+  rider_reference: string | null;
   rider_verified_at: Date | null;
+  pickup_address: string | null;
+  destination_address: string | null;
+  delivery_window: string | null;
   delivery_fees_kobo: string | null;
+  delivery_outcome: string | null;
+  failure_reason: string | null;
   refunded_kobo: string;
   photos_enabled: boolean;
   checkout_token: string | null;
@@ -47,6 +63,7 @@ interface TransactionRow extends QueryResultRow {
   updated_at: Date;
   payment_checkout_url?: string | null;
   payment_status?: string | null;
+  has_dispute?: boolean;
 }
 
 function accountRole(row: TransactionRow, accountId: string): 'buyer' | 'seller' | null {
@@ -59,30 +76,77 @@ function safeKobo(value: string): number {
   return koboToJson(BigInt(value));
 }
 
+function clientActions(
+  state: TransactionState,
+  role: 'buyer' | 'seller',
+  hasDispute: boolean,
+): Array<{ id: string; to: TransactionState; label: string }> {
+  const permitted = role === 'buyer'
+    ? ['AWAITING_PAYMENT', 'BUYER_INSPECTION', 'RELEASED', 'CANCELLED']
+    : ['AWAITING_BUYER_VERIFICATION', 'SELLER_PROCESSING', 'SHIPPED', 'DELIVERY_FAILED', 'CANCELLED'];
+  const actions: Array<{ id: string; to: TransactionState; label: string }> = allowedTransitions(state)
+    .filter((next) => !ENGINE_ONLY_STATES.has(next) && permitted.includes(next))
+    .map((next) => ({ id: next, to: next, label: next.replaceAll('_', ' ').toLowerCase() }));
+  if (role === 'buyer' && !hasDispute && allowedTransitions(state).includes('DISPUTED')) {
+    actions.push({ id: 'RAISE_DISPUTE', to: 'DISPUTED', label: 'raise dispute' });
+  }
+  return actions;
+}
+
 export class PostgresTransactionRepository {
   constructor(private readonly pool: Pool) {}
 
-  async create(sellerAccountId: string, input: { title: string; description?: string; amountKobo: number; counterpartyReference: string; photosEnabled?: boolean }, idempotency: IdempotencyContext): Promise<Record<string, unknown>> {
+  async create(
+    initiatorAccountId: string,
+    input: {
+      title: string;
+      description?: string;
+      amountKobo: number;
+      initiatorRole: 'BUYER' | 'SELLER';
+      counterpartyReference: string;
+      delivery?: {
+        method: 'SELLER_RIDER' | 'INTEGRATED_COURIER' | 'BUYER_ARRANGED';
+        pickup_address?: string;
+        destination_address?: string;
+        delivery_window?: string;
+      };
+      photosEnabled?: boolean;
+    },
+    idempotency: IdempotencyContext,
+  ): Promise<Record<string, unknown>> {
     const amountKobo = parseKobo(input.amountKobo);
     const fees = calculateFees(amountKobo);
+    if (input.initiatorRole === 'BUYER' && input.delivery) throw new Error('DELIVERY_SELLER_ONLY');
     const client = await this.pool.connect();
     try {
       await client.query('begin');
       const execution = await beginIdempotentTransaction(client, idempotency, async () => {
-        const seller = await client.query<QueryResultRow & { id: string; name: string; reference: string; roles: string[] }>(
-          'select id, name, reference, roles from accounts where id = $1 and deleted_at is null and frozen_at is null for update',
-          [sellerAccountId],
+        const initiator = await client.query<QueryResultRow & {
+          id: string; name: string; reference: string; roles: string[];
+          email_verified_at: Date | null; phone_verified_at: Date | null;
+        }>(
+          `select id, name, reference, roles, email_verified_at, phone_verified_at
+           from accounts where id = $1 and deleted_at is null and frozen_at is null for update`,
+          [initiatorAccountId],
         );
-        if (!seller.rows[0] || !seller.rows[0].roles.includes('SELLER')) throw new Error('SELLER_ROLE_REQUIRED');
-        const buyer = await client.query<QueryResultRow & { id: string; name: string; reference: string; roles: string[] }>(
+        if (!initiator.rows[0] || !initiator.rows[0].roles.includes(input.initiatorRole)) {
+          throw new Error('INITIATOR_ROLE_REQUIRED');
+        }
+        if (!initiator.rows[0].email_verified_at && !initiator.rows[0].phone_verified_at) {
+          throw new Error('INITIATOR_NOT_VERIFIED');
+        }
+        const counterparty = await client.query<QueryResultRow & { id: string; name: string; reference: string; roles: string[] }>(
           `select id, name, reference, roles from accounts
-           where reference = $1 and deleted_at is null
-             and roles && array['BUYER', 'SELLER']::account_role[]
+           where reference = $1 and deleted_at is null and frozen_at is null
+             and $2::account_role = any(roles)
              and (email_verified_at is not null or phone_verified_at is not null)
            limit 1`,
-          [input.counterpartyReference],
+          [input.counterpartyReference, input.initiatorRole === 'BUYER' ? 'SELLER' : 'BUYER'],
         );
-        if (!buyer.rows[0] || buyer.rows[0].id === sellerAccountId) throw new Error('COUNTERPARTY_NOT_FOUND');
+        if (!counterparty.rows[0] || counterparty.rows[0].id === initiatorAccountId) {
+          throw new Error('COUNTERPARTY_NOT_FOUND');
+        }
+        const { buyer, seller } = assignTransactionParties(initiator.rows[0], counterparty.rows[0], input.initiatorRole);
 
         const id = randomUUID();
         const reference = `VSP-${randomInt(100_000, 1_000_000)}`;
@@ -96,29 +160,38 @@ export class PostgresTransactionRepository {
           `insert into transactions (
              id, reference, title, description, buyer_account_id, buyer_name, buyer_reference,
              seller_account_id, seller_name, seller_reference, amount_kobo, buyer_fee_kobo, seller_fee_kobo,
-             photos_enabled, checkout_token, checkout_expires_at
-           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             photos_enabled, checkout_token, checkout_expires_at, delivery_method, pickup_address,
+             destination_address, delivery_window
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
            returning created_at`,
           [id, reference, input.title.trim(), input.description?.trim() ?? null,
-            buyer.rows[0].id, buyer.rows[0].name, buyer.rows[0].reference,
-            seller.rows[0].id, seller.rows[0].name, seller.rows[0].reference,
+            buyer.id, buyer.name, buyer.reference,
+            seller.id, seller.name, seller.reference,
             amountKobo.toString(), fees.buyerFeeKobo.toString(), fees.sellerFeeKobo.toString(),
-            input.photosEnabled ?? false, checkoutToken, checkoutDeadline.toISOString()],
+            input.photosEnabled ?? false, checkoutToken, checkoutDeadline.toISOString(),
+            input.delivery?.method ?? null, input.delivery?.pickup_address ?? null,
+            input.delivery?.destination_address ?? null, input.delivery?.delivery_window ?? null],
         );
         await client.query(
           `insert into transaction_events (transaction_id, state, actor, actor_account_id, note)
-           values ($1, 'CREATED', 'seller', $2, 'Transaction created')`,
-          [id, sellerAccountId],
+           values ($1, 'CREATED', $2, $3, 'Transaction created')`,
+          [id, input.initiatorRole.toLowerCase(), initiatorAccountId],
         );
         await client.query(
           `insert into outbox_events (topic, transaction_id, payload)
            values ('transaction.created', $1, $2)`,
-          [id, JSON.stringify({ reference, buyer_account_id: buyer.rows[0].id, seller_account_id: sellerAccountId })],
+          [id, JSON.stringify({ reference, buyer_account_id: buyer.id, seller_account_id: seller.id })],
         );
         return {
           id, reference, title: input.title.trim(), description: input.description?.trim() ?? null,
           state: 'CREATED', amount_kobo: koboToJson(amountKobo),
           photos_enabled: input.photosEnabled ?? false,
+          delivery: input.delivery ? {
+            method: input.delivery.method,
+            pickup_address: input.delivery.pickup_address ?? null,
+            destination_address: input.delivery.destination_address ?? null,
+            delivery_window: input.delivery.delivery_window ?? null,
+          } : null,
           checkout: { token: checkoutToken, expires_at: checkoutDeadline.toISOString() },
           fees: { buyer_fee_kobo: koboToJson(fees.buyerFeeKobo), seller_fee_kobo: koboToJson(fees.sellerFeeKobo), buyer_total_kobo: koboToJson(fees.buyerTotalKobo), seller_net_kobo: koboToJson(fees.sellerNetKobo) },
           created_at: created.rows[0]!.created_at.toISOString(),
@@ -148,7 +221,7 @@ export class PostgresTransactionRepository {
     const count = await this.pool.query<{ total: string }>(`select count(*)::text as total from transactions t where ${filters}`, params);
     const pageParams = [...params, options.limit, options.offset];
     const rows = await this.pool.query<TransactionRow>(
-      `select t.*, (t.buyer_account_id = $1) as is_buyer
+      `select t.*, exists(select 1 from disputes d where d.transaction_id = t.id) as has_dispute
        from transactions t where ${filters}
        order by t.updated_at desc limit $${pageParams.length - 1} offset $${pageParams.length}`,
       pageParams,
@@ -163,6 +236,14 @@ export class PostgresTransactionRepository {
         role,
         counterparty_name: role === 'buyer' ? row.seller_name : row.buyer_name,
         amount_kobo: safeKobo(row.amount_kobo),
+        buyer_fee_kobo: safeKobo(row.buyer_fee_kobo),
+        seller_fee_kobo: safeKobo(row.seller_fee_kobo),
+        buyer_total_kobo: safeKobo(row.buyer_total_kobo),
+        seller_net_kobo: safeKobo(row.seller_net_kobo),
+        delivery_method: row.delivery_method,
+        delivery_outcome: row.delivery_outcome,
+        actions: clientActions(row.state, role, row.has_dispute === true),
+        created_at: row.created_at.toISOString(),
         updated_at: row.updated_at.toISOString(),
       } satisfies TransactionListItem;
     });
@@ -205,20 +286,14 @@ export class PostgresTransactionRepository {
       this.pool.query<QueryResultRow>(
         `select state, actor, note, at from transaction_events where transaction_id = $1 order by at`, [id]),
       this.pool.query<QueryResultRow>(
-        `select type, at from delivery_events where transaction_id = $1 order by at desc limit 1`, [id]),
+        `select type, at, reason, location, rider_verified, reported_by
+         from delivery_events where transaction_id = $1 order by at, id`, [id]),
     ]);
 
     const ownFee = role === 'buyer'
       ? { buyer_fee_kobo: safeKobo(row.buyer_fee_kobo), buyer_total_kobo: safeKobo(row.buyer_total_kobo) }
       : { seller_fee_kobo: safeKobo(row.seller_fee_kobo), seller_net_kobo: safeKobo(row.seller_net_kobo) };
-    const actions: Array<{ id: string; to: TransactionState; label: string }> = allowedTransitions(row.state)
-      .filter((state) => !ENGINE_ONLY_STATES.has(state) && (role === 'buyer'
-        ? ['AWAITING_PAYMENT', 'BUYER_INSPECTION', 'RELEASED', 'CANCELLED'].includes(state)
-        : ['AWAITING_BUYER_VERIFICATION', 'SELLER_PROCESSING', 'SHIPPED', 'DELIVERY_FAILED', 'CANCELLED'].includes(state)))
-      .map((state) => ({ id: state, to: state, label: state.replaceAll('_', ' ').toLowerCase() }));
-    if (role === 'buyer' && dispute.rows.length === 0 && allowedTransitions(row.state).includes('DISPUTED')) {
-      actions.push({ id: 'RAISE_DISPUTE', to: 'DISPUTED', label: 'raise dispute' });
-    }
+    const actions = clientActions(row.state, role, dispute.rows.length > 0);
 
     return {
       id: row.id,
@@ -241,15 +316,35 @@ export class PostgresTransactionRepository {
         expires_at: row.checkout_expires_at ? row.checkout_expires_at.toISOString() : null,
         opened_at: row.checkout_opened_at ? row.checkout_opened_at.toISOString() : null,
       } : null,
-      fees: ownFee,
+      fees: {
+        ...ownFee,
+        buyer_fee_kobo: safeKobo(row.buyer_fee_kobo),
+        seller_fee_kobo: safeKobo(row.seller_fee_kobo),
+        buyer_total_kobo: safeKobo(row.buyer_total_kobo),
+        seller_net_kobo: safeKobo(row.seller_net_kobo),
+      },
       payment: role === 'buyer' && row.state === 'AWAITING_PAYMENT'
         ? { checkout_url: row.payment_checkout_url ?? null, status: row.payment_status ?? 'PENDING' }
         : null,
       delivery: {
         method: row.delivery_method,
+        rider_name: row.rider_name,
+        rider_reference: row.rider_reference,
         rider_verified: row.rider_verified_at !== null,
+        pickup_address: row.pickup_address,
+        destination_address: row.destination_address,
+        delivery_window: row.delivery_window,
         delivery_fees_kobo: row.delivery_fees_kobo === null ? null : safeKobo(row.delivery_fees_kobo),
-        latest_event: delivery.rows[0] ? { type: delivery.rows[0].type, at: (delivery.rows[0].at as Date).toISOString() } : null,
+        outcome: row.delivery_outcome,
+        failure_reason: row.failure_reason,
+        events: delivery.rows.map((event) => ({
+          type: event.type,
+          at: (event.at as Date).toISOString(),
+          reason: event.reason,
+          location: event.location,
+          rider_verified: event.rider_verified,
+          reported_by: event.reported_by,
+        })),
       },
       evidence: evidence.rows.map((item) => ({
         id: item.id,
