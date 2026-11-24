@@ -75,6 +75,15 @@ export function createNombaRouter(pool: Pool, escrow: EscrowService) {
         response.status(200).json({ received: true });
         return;
       }
+      // The payment reconciler may already have funded this deal from a lost
+      // or late webhook. Acknowledge instead of failing, so Nomba stops retrying.
+      const alreadyPaid = await pool.query(
+        "select 1 from payment_intents where transaction_id = $1 and status = 'PAID'", [payment.transaction_id],
+      );
+      if (alreadyPaid.rowCount) {
+        response.status(200).json({ received: true, applied: false });
+        return;
+      }
 
       const verified = await nomba.verifyTransaction(payment.provider_order_reference);
       if (verified.status !== 'SUCCESS') {

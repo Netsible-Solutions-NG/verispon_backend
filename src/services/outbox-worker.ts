@@ -7,6 +7,7 @@ import { decryptSecret } from '../auth/secret-payload.js';
 import { APPLICATION_SECRET } from '../config.js';
 import { NombaAdapter } from '../adapters/nomba.js';
 import { PayoutService } from './payout-service.js';
+import { findOpenPaymentIntents, reconcilePayments } from './payment-reconciler.js';
 import { payoutDispatchPosting, payoutSettlementPosting, assertBalanced } from '../domain/ledger.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -431,6 +432,18 @@ export async function runWorkers(pool: Pool): Promise<void> {
   const drain = async () => {
     try { await outbox.drainBatch(); } catch (error) { console.error('Outbox batch failed', error); }
   };
+  const nomba = new NombaAdapter();
+  const reconcile = async () => {
+    try {
+      const funded = await reconcilePayments({
+        findOpen: () => findOpenPaymentIntents(pool),
+        verify: (reference) => nomba.verifyTransaction(reference),
+        confirmFunding: (...args) => escrow.confirmFunding(...args),
+        warn: (message, detail) => console.warn(message, detail),
+      });
+      if (funded) console.info(`Payment reconciliation funded ${funded} transaction(s)`);
+    } catch (error) { console.error('Payment reconciliation failed', error); }
+  };
   const autoRelease = async () => {
     try {
       if (!Number(process.env.AUTO_RELEASE_HOURS)) return;
@@ -465,6 +478,7 @@ export async function runWorkers(pool: Pool): Promise<void> {
   await reportStaleTransactions();
   setInterval(() => { void drain(); }, 5_000);
   setInterval(() => { void autoRelease(); }, 60_000);
+  setInterval(() => { void reconcile(); }, 3 * 60_000);
   setInterval(() => { void cleanup(); }, 5 * 60_000);
   setInterval(() => { void reportStaleTransactions(); }, 60 * 60_000);
   setInterval(() => {
