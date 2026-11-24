@@ -22,6 +22,7 @@ import { createNombaRouter } from './routes/nomba-routes.js';
 import { createPayoutDestinationRouter } from './routes/payout-destination-routes.js';
 import { CheckoutService, PostgresCheckoutRepository } from './services/checkout-service.js';
 import { createCheckoutRouter } from './routes/checkout-routes.js';
+import { createSellerProfileRouter } from './routes/seller-profile-routes.js';
 
 /**
  * Number of migrations that must be applied before the API can serve traffic.
@@ -101,6 +102,8 @@ export function createApp() {
     // Mounted outside /api and without a session: the payment link is the only
     // unauthenticated read, and it answers to the token in the path.
     app.use(createCheckoutRouter(new CheckoutService(new PostgresCheckoutRepository(pool))));
+    // Public trust profile: verification and track record only, no contact details.
+    app.use('/api/public', createSellerProfileRouter(pool));
     app.use('/api/auth', createAuthRouter(auth));
     app.use('/api/transactions', createTransactionRouter(
       auth,

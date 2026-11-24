@@ -468,6 +468,35 @@ paths:
               schema: { type: string, format: binary }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+  /api/public/sellers/{reference}:
+    get:
+      summary: Public seller trust profile
+      description: Unauthenticated. Verification and track record only; never phone or email. Frozen, deleted and non-seller accounts return 404.
+      parameters:
+        - { name: reference, in: path, required: true, schema: { type: string, pattern: '^VSP-[A-Za-z0-9]{3,12}$' } }
+      responses:
+        '200':
+          description: Seller profile
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seller]
+                properties:
+                  seller:
+                    type: object
+                    required: [reference, display_name, phone_verified, email_verified, member_since, completed_deals, dispute_rate, refunded_deals, badge]
+                    properties:
+                      reference: { type: string }
+                      display_name: { type: string }
+                      phone_verified: { type: boolean }
+                      email_verified: { type: boolean }
+                      member_since: { type: string, format: date-time }
+                      completed_deals: { type: integer }
+                      dispute_rate: { type: [number, 'null'] }
+                      refunded_deals: { type: integer }
+                      badge: { type: string, enum: [PROTECTED, NEW] }
+        '404': { description: Seller not found }
   /checkout/{token}:
     get:
       tags: [Checkout]
