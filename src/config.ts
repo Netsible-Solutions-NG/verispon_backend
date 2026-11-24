@@ -14,8 +14,9 @@ export const configSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
   DATABASE_URL: optionalUrl,
+  DATABASE_CA_CERT: optionalString,
   SESSION_SECRET: optionalString.pipe(z.string().min(32).optional()),
-  WEB_ORIGIN: z.string().url().default(process.env.NODE_ENV === 'production' ? 'https://verispon.com' : 'http://localhost:3000'),
+  WEB_ORIGIN: z.string().url().default(process.env.NODE_ENV === 'production' ? 'https://verispon.app' : 'http://localhost:3000'),
   AUTO_RELEASE_HOURS: z.preprocess(
     (value) => value === '' || value === undefined ? undefined : value,
     z.coerce.number().positive().max(720).optional(),

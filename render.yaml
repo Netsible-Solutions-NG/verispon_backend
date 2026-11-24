@@ -13,4 +13,6 @@ services:
       - key: SESSION_SAME_SITE
         value: none
       - key: WEB_ORIGIN
-        value: https://verispon.com
+        value: https://verispon.app
+      - key: DATABASE_CA_CERT
+        sync: false

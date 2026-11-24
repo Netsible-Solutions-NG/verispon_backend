@@ -79,6 +79,11 @@ not interchangeable:
 | Session pooler (`<region>.pooler.supabase.com:5432`) | `npm run db:migrate` when direct access is unavailable; API/worker if needed | Session mode retains the server connection and supports the advisory lock. |
 | Transaction pooler (`<region>.pooler.supabase.com:6543`) | API and worker runtime | Do not use for migrations: transaction pooling can release the server session between statements. |
 
+In production the API pool always verifies the database certificate. Supabase uses its own
+root CA, so set `DATABASE_CA_CERT` to the PEM from Supabase dashboard -> Database -> SSL
+Configuration -> Download certificate (literal `\n` line breaks are accepted). Without it the
+pool fails with `SELF_SIGNED_CERT_IN_CHAIN` and `/health/ready` reports `database_unavailable`.
+
 Use `?sslmode=verify-full` on both. `require` is verified today, but pg-connection-string
 warns that it stops being verified in pg v9.
 
