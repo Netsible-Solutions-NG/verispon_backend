@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { idempotencyContext } from '../db/idempotency.js';
-import { TRANSACTION_STATES } from '../domain/escrow.js';
+import { DISPATCH_DAYS_MAX, DISPATCH_DAYS_MIN, TRANSACTION_STATES } from '../domain/escrow.js';
 import type { AuthService } from '../services/auth-service.js';
 import { AuthorizationError, ConflictError, EscrowService, ResourceNotFoundError, ValidationError } from '../services/escrow-service.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -23,6 +23,8 @@ const createSchema = z.object({
   // Condition photos are opt-in and may be requested by either role; the flag
   // only ever turns the gate on, so a client cannot use it to relax one.
   photos_enabled: z.boolean().optional(),
+  // Days the seller has to dispatch once paid. Missing it refunds the buyer in full.
+  dispatch_days: z.number().int().min(DISPATCH_DAYS_MIN).max(DISPATCH_DAYS_MAX).optional(),
 }).strict();
 const listSchema = z.object({
   state: z.array(z.enum(TRANSACTION_STATES)).optional(),
@@ -83,6 +85,7 @@ export function createTransactionRouter(auth: AuthService, transactions: Postgre
           },
         }),
         ...(input.photos_enabled === undefined ? {} : { photosEnabled: input.photos_enabled }),
+        ...(input.dispatch_days === undefined ? {} : { dispatchDays: input.dispatch_days }),
       }, key);
       response.status(201).json(result);
     } catch (error) { next(error); }

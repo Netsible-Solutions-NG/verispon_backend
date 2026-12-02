@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { TransactionState } from '../src/domain/escrow.js';
+import { dueDispatchWarningStage, dueReleaseReminderStage, type TransactionState } from '../src/domain/escrow.js';
 import type { LedgerLeg } from '../src/domain/ledger.js';
 import type { EscrowRepository, EscrowTransaction, EscrowUnitOfWork } from '../src/repositories/escrow-repository.js';
 import { AuthorizationError, ConflictError, EscrowService, ResourceNotFoundError, ValidationError } from '../src/services/escrow-service.js';
@@ -8,7 +8,9 @@ class MemoryEscrowRepository implements EscrowRepository {
   postings: LedgerLeg[][] = [];
   events: TransactionState[] = [];
   outbox: string[] = [];
-  updates: Array<{ state: TransactionState; refundedKobo?: bigint; payoutAuthorised?: boolean }> = [];
+  outboxPayloads: Array<{ topic: string; payload: Record<string, unknown> }> = [];
+  reminderStages = { release: 0, dispatch: 0 };
+  updates: Array<{ state: TransactionState; refundedKobo?: bigint; payoutAuthorised?: boolean; buyerFeeRefundedKobo?: bigint; startDispatchClock?: boolean; autoReleaseHours?: number }> = [];
   disputeResolution: string | null = null;
   disputeResponseCount = 0;
   auditActions: string[] = [];
@@ -20,7 +22,7 @@ class MemoryEscrowRepository implements EscrowRepository {
     id: 'tx-1', reference: 'VSP-123456', state: 'BUYER_INSPECTION',
     buyerAccountId: 'buyer-1', sellerAccountId: 'seller-1',
     amountKobo: 500_000n, buyerFeeKobo: 10_000n, sellerFeeKobo: 5_000n, refundedKobo: 0n, autoReleaseAt: null,
-    photosEnabled: false,
+    photosEnabled: false, dispatchDays: 3, dispatchDueAt: null,
   };
 
   async transaction<T>(work: (unit: EscrowUnitOfWork) => Promise<T>): Promise<T> {
@@ -32,23 +34,37 @@ class MemoryEscrowRepository implements EscrowRepository {
       hasEvidence: async (_transactionId, type) => this.evidenceTypes.has(type),
       escrowCashBalance: async () => this.postedEscrowCash,
       updateState: async (_transaction, state, _actor, options) => {
-        this.updates.push({ state, ...(options?.refundedKobo === undefined ? {} : { refundedKobo: options.refundedKobo }), ...(options?.payoutAuthorised === undefined ? {} : { payoutAuthorised: options.payoutAuthorised }) });
+        this.updates.push({
+          state,
+          ...(options?.refundedKobo === undefined ? {} : { refundedKobo: options.refundedKobo }),
+          ...(options?.payoutAuthorised === undefined ? {} : { payoutAuthorised: options.payoutAuthorised }),
+          ...(options?.buyerFeeRefundedKobo === undefined ? {} : { buyerFeeRefundedKobo: options.buyerFeeRefundedKobo }),
+          ...(options?.startDispatchClock === undefined ? {} : { startDispatchClock: options.startDispatchClock }),
+          ...(options?.autoReleaseHours === undefined ? {} : { autoReleaseHours: options.autoReleaseHours }),
+        });
         this.transactionRecord = { ...this.transactionRecord, state, ...(options?.refundedKobo === undefined ? {} : { refundedKobo: options.refundedKobo }) };
       },
       writePosting: async (_transactionId, _actor, legs) => { this.postings.push([...legs]); },
       appendEvent: async (_transactionId, state) => { this.events.push(state); },
-      enqueue: async (topic) => { this.outbox.push(topic); },
+      enqueue: async (topic, _transactionId, payload) => { this.outbox.push(topic); this.outboxPayloads.push({ topic, payload }); },
       createDispute: async () => { this.hasOpen = true; },
       createDisputeResponse: async () => { this.disputeResponseCount += 1; },
       resolveDispute: async (_transactionId, _resolvedBy, status) => { this.disputeResolution = status; this.hasOpen = false; },
       writeAudit: async (_actorId, action) => { this.auditActions.push(action); },
       claimProviderEvent: async () => true,
       markPaymentIntentPaid: async () => undefined,
+      advanceReminderStage: async (_transactionId, kind, stage) => {
+        if (this.reminderStages[kind] >= stage) return false;
+        this.reminderStages[kind] = stage;
+        return true;
+      },
     };
     return work(unit);
   }
 
   async findDueAutoReleases(): Promise<string[]> { return []; }
+  async findDueDispatchExpiries(): Promise<string[]> { return []; }
+  async findDueReminders() { return []; }
 }
 
 describe('escrow service', () => {
@@ -352,5 +368,136 @@ describe('escrow service', () => {
 
     await expect(service.openDispute('tx-1', { accountId: 'buyer-1', kind: 'buyer' }, 'ITEM_DAMAGED', 'The item arrived damaged on arrival.'))
       .rejects.toBeInstanceOf(ConflictError);
+  });
+});
+
+describe('customer guarantees', () => {
+  const HOUR = 3_600_000;
+
+  it('starts the dispatch clock when payment is confirmed', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'AWAITING_PAYMENT' };
+    const service = new EscrowService(repository);
+
+    await service.confirmFunding('tx-1', 510_000n, 'evt-1', 'nomba-1', 'order-1');
+
+    expect(repository.updates[0]).toMatchObject({ state: 'FUNDED', startDispatchClock: true });
+  });
+
+  it('refunds principal and buyer fee when the seller misses the dispatch deadline', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'SELLER_PROCESSING', dispatchDueAt: new Date(Date.now() - 1000) };
+    const service = new EscrowService(repository);
+
+    await expect(service.expireDispatch('tx-1')).resolves.toBe(true);
+
+    expect(repository.postings[0]).toEqual([
+      { account: 'escrow_cash', direction: 'D', amountKobo: 500_000n, memo: 'Escrow principal refunded' },
+      { account: 'refund_payable', direction: 'C', amountKobo: 500_000n, memo: 'Refund payable to buyer' },
+      { account: 'buyer_fee_revenue', direction: 'D', amountKobo: 10_000n, memo: 'Buyer fee returned under the customer guarantee' },
+      { account: 'refund_payable', direction: 'C', amountKobo: 10_000n, memo: 'Buyer fee payable back to the buyer' },
+    ]);
+    expect(repository.updates[0]).toMatchObject({ state: 'REFUNDED', refundedKobo: 500_000n, buyerFeeRefundedKobo: 10_000n });
+    expect(repository.outboxPayloads.find((e) => e.topic === 'refund.requested')?.payload)
+      .toMatchObject({ amount_kobo: '510000', buyer_fee_refunded_kobo: '10000', reason: 'dispatch_deadline' });
+  });
+
+  it('does not refund before the deadline, after dispatch, or while a dispute is open', async () => {
+    const early = new MemoryEscrowRepository();
+    early.transactionRecord = { ...early.transactionRecord, state: 'FUNDED', dispatchDueAt: new Date(Date.now() + HOUR) };
+    await expect(new EscrowService(early).expireDispatch('tx-1')).resolves.toBe(false);
+
+    const shipped = new MemoryEscrowRepository();
+    shipped.transactionRecord = { ...shipped.transactionRecord, state: 'SHIPPED', dispatchDueAt: new Date(Date.now() - HOUR) };
+    await expect(new EscrowService(shipped).expireDispatch('tx-1')).resolves.toBe(false);
+
+    const disputed = new MemoryEscrowRepository();
+    disputed.hasOpen = true;
+    disputed.transactionRecord = { ...disputed.transactionRecord, state: 'FUNDED', dispatchDueAt: new Date(Date.now() - HOUR) };
+    await expect(new EscrowService(disputed).expireDispatch('tx-1')).resolves.toBe(false);
+
+    for (const repo of [early, shipped, disputed]) expect(repo.postings).toHaveLength(0);
+  });
+
+  it('returns the buyer fee when the buyer wins a dispute outright', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.hasOpen = true;
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'UNDER_REVIEW' };
+    const service = new EscrowService(repository);
+
+    await service.resolveDispute('tx-1', { accountId: 'admin-1', kind: 'admin' }, 'REFUND', 'Item never arrived; buyer refunded.');
+
+    expect(repository.postings[0]).toContainEqual({ account: 'buyer_fee_revenue', direction: 'D', amountKobo: 10_000n, memo: 'Buyer fee returned under the customer guarantee' });
+    expect(repository.outboxPayloads.find((e) => e.topic === 'refund.requested')?.payload)
+      .toMatchObject({ amount_kobo: '510000', buyer_fee_refunded_kobo: '10000' });
+  });
+
+  it('keeps the buyer fee on a partial refund', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.hasOpen = true;
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'UNDER_REVIEW' };
+    const service = new EscrowService(repository);
+
+    await service.resolveDispute('tx-1', { accountId: 'admin-1', kind: 'admin' }, 'PARTIAL_REFUND', 'Minor damage; part refund agreed.', 100_000n);
+
+    expect(repository.postings[0]).toContainEqual({ account: 'platform_equity', direction: 'C', amountKobo: 10_000n, memo: 'Retained buyer fee recognised as platform equity' });
+    expect(repository.outboxPayloads.find((e) => e.topic === 'refund.requested')?.payload).toMatchObject({ amount_kobo: '100000', buyer_fee_refunded_kobo: '0' });
+  });
+
+  it('lets either party record delivery, which starts the 48h release clock', async () => {
+    for (const who of ['buyer-1', 'seller-1']) {
+      const repository = new MemoryEscrowRepository();
+      repository.transactionRecord = { ...repository.transactionRecord, state: 'SHIPPED' };
+      await expect(new EscrowService(repository).transition('tx-1', who, 'DELIVERED')).resolves.toMatchObject({ state: 'DELIVERED' });
+      expect(repository.updates[0]).toMatchObject({ state: 'DELIVERED', autoReleaseHours: 48 });
+    }
+  });
+
+  it('refuses delivery from a non-party or before shipping', async () => {
+    const outsider = new MemoryEscrowRepository();
+    outsider.transactionRecord = { ...outsider.transactionRecord, state: 'SHIPPED' };
+    await expect(new EscrowService(outsider).transition('tx-1', 'stranger', 'DELIVERED')).rejects.toBeInstanceOf(ResourceNotFoundError);
+
+    const early = new MemoryEscrowRepository();
+    early.transactionRecord = { ...early.transactionRecord, state: 'SELLER_PROCESSING' };
+    await expect(new EscrowService(early).transition('tx-1', 'seller-1', 'DELIVERED')).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  it('keeps the delivery clock when the buyer starts inspecting', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'DELIVERED', autoReleaseAt: new Date(Date.now() + 40 * HOUR) };
+    await new EscrowService(repository).transition('tx-1', 'buyer-1', 'BUYER_INSPECTION');
+    expect(repository.updates[0]?.autoReleaseHours).toBeUndefined();
+  });
+
+  it('auto-releases a delivered deal the buyer never responded to', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'DELIVERED', autoReleaseAt: new Date(Date.now() - 1000) };
+    await expect(new EscrowService(repository).autoRelease('tx-1')).resolves.toBe(true);
+    expect(repository.updates.map((u) => u.state)).toEqual(['BUYER_INSPECTION', 'RELEASED']);
+    expect(repository.outbox).toContain('payout.requested');
+  });
+
+  it('queues each reminder once', async () => {
+    const repository = new MemoryEscrowRepository();
+    repository.transactionRecord = { ...repository.transactionRecord, state: 'DELIVERED', autoReleaseAt: new Date(Date.now() + 5 * HOUR) };
+    const service = new EscrowService(repository);
+    const candidate = { transactionId: 'tx-1', kind: 'release' as const, stage: 2 };
+
+    await expect(service.queueReminder(candidate)).resolves.toBe(true);
+    await expect(service.queueReminder(candidate)).resolves.toBe(false);
+    expect(repository.outbox.filter((t) => t === 'transaction.reminder')).toHaveLength(1);
+    expect(repository.outboxPayloads[0]?.payload).toMatchObject({ kind: 'release', stage: 2, reminder_hours: 6 });
+  });
+
+  it('works out which reminder is due', () => {
+    expect(dueReleaseReminderStage(30, 0)).toBe(0);
+    expect(dueReleaseReminderStage(23, 0)).toBe(1);
+    expect(dueReleaseReminderStage(5, 1)).toBe(2);
+    expect(dueReleaseReminderStage(0.5, 0)).toBe(3);   // a sleeping worker sends only the most urgent
+    expect(dueReleaseReminderStage(0.5, 3)).toBe(0);
+    expect(dueDispatchWarningStage(0.4, 0)).toBe(0);
+    expect(dueDispatchWarningStage(0.6, 0)).toBe(1);
+    expect(dueDispatchWarningStage(0.95, 1)).toBe(2);
   });
 });

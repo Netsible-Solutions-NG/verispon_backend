@@ -1,12 +1,14 @@
 import {
   assertClientTransition,
   assertTransition,
+  AWAITING_DISPATCH_STATES,
   FUNDS_HELD_STATES,
+  RELEASE_REMINDER_HOURS,
   type ActorKind,
   type TransactionState,
 } from '../domain/escrow.js';
 import { fundingPosting, refundPosting, releasePosting } from '../domain/ledger.js';
-import type { EscrowRepository, EscrowTransaction, EscrowUnitOfWork } from '../repositories/escrow-repository.js';
+import type { EscrowRepository, EscrowTransaction, EscrowUnitOfWork, ReminderCandidate } from '../repositories/escrow-repository.js';
 import type { IdempotencyContext } from '../db/idempotency.js';
 import { config } from '../config.js';
 
@@ -95,6 +97,7 @@ export class EscrowService {
   constructor(private readonly repository: EscrowRepository) {}
 
   async transition(transactionId: string, accountId: string, to: TransactionState, note?: string, idempotency?: IdempotencyContext): Promise<{ transaction_id: string; state: TransactionState }> {
+    if (to === 'DELIVERED') return this.recordDelivery(transactionId, accountId, note, idempotency);
     assertClientTransition(to);
     return this.repository.transaction(async (unit) => {
       const transaction = await unit.findTransactionForUpdate(transactionId);
@@ -135,7 +138,7 @@ export class EscrowService {
         });
       } else {
         const stateOptions = to === 'CANCELLED' && note ? { cancellationReason: note }
-          : to === 'BUYER_INSPECTION' && config.AUTO_RELEASE_HOURS ? { autoReleaseHours: config.AUTO_RELEASE_HOURS }
+          : to === 'BUYER_INSPECTION' && !transaction.autoReleaseAt ? { autoReleaseHours: config.AUTO_RELEASE_HOURS }
           : {};
         await unit.updateState(transaction, to, accountId, stateOptions);
       }
@@ -152,15 +155,24 @@ export class EscrowService {
   async autoRelease(transactionId: string): Promise<boolean> {
     return this.repository.transaction(async (unit) => {
       const transaction = await unit.findTransactionForUpdate(transactionId);
-      if (!transaction || transaction.state !== 'BUYER_INSPECTION' || !transaction.autoReleaseAt) return false;
+      if (!transaction || (transaction.state !== 'BUYER_INSPECTION' && transaction.state !== 'DELIVERED') || !transaction.autoReleaseAt) return false;
       if (transaction.autoReleaseAt.getTime() > Date.now() || await unit.hasOpenDispute(transaction.id)) return false;
       if (!(await unit.hasPayoutDestination(transaction.sellerAccountId))) return false;
-      assertTransition(transaction.state, 'RELEASED');
-      const principal = transaction.amountKobo - transaction.refundedKobo;
-      if (principal <= transaction.sellerFeeKobo) throw new ValidationError('Remaining principal must exceed the seller fee');
-      await assertEscrowCovers(unit, transaction.id, principal);
-      await unit.writePosting(transaction.id, 'system', releasePosting(principal, transaction.sellerFeeKobo));
-      await unit.updateState(transaction, 'RELEASED', null, { payoutAuthorised: true });
+      let current = transaction;
+      if (current.state === 'DELIVERED') {
+        // Silence after delivery is acceptance: pass through inspection so the
+        // event history shows the same path a buyer-confirmed release takes.
+        assertTransition(current.state, 'BUYER_INSPECTION');
+        await unit.updateState(current, 'BUYER_INSPECTION', null);
+        await unit.appendEvent(current.id, 'BUYER_INSPECTION', 'system', null, 'Inspection window ended without a response');
+        current = { ...current, state: 'BUYER_INSPECTION' };
+      }
+      assertTransition(current.state, 'RELEASED');
+      const principal = current.amountKobo - current.refundedKobo;
+      if (principal <= current.sellerFeeKobo) throw new ValidationError('Remaining principal must exceed the seller fee');
+      await assertEscrowCovers(unit, current.id, principal);
+      await unit.writePosting(current.id, 'system', releasePosting(principal, current.sellerFeeKobo));
+      await unit.updateState(current, 'RELEASED', null, { payoutAuthorised: true });
       await unit.appendEvent(transaction.id, 'RELEASED', 'system', null, 'Automatically released after inspection window');
       await unit.enqueue('payout.requested', transaction.id, { amount_kobo: (principal - transaction.sellerFeeKobo).toString() });
       await unit.enqueue('transaction.state_changed', transaction.id, { from: transaction.state, to: 'RELEASED', reason: 'auto_release' });
@@ -219,8 +231,8 @@ export class EscrowService {
       if (paidAmountKobo !== expectedAmount) throw new ValidationError('Payment amount does not match the transaction total');
 
       await unit.writePosting(transaction.id, 'system', fundingPosting(transaction.amountKobo, transaction.buyerFeeKobo));
-      await unit.updateState(transaction, 'FUNDED', null);
-      await unit.appendEvent(transaction.id, 'FUNDED', 'system', null, 'Payment confirmed');
+      await unit.updateState(transaction, 'FUNDED', null, { startDispatchClock: true });
+      await unit.appendEvent(transaction.id, 'FUNDED', 'system', null, `Payment confirmed. Seller must dispatch within ${transaction.dispatchDays} day${transaction.dispatchDays === 1 ? '' : 's'}`);
       await unit.enqueue('transaction.funded', transaction.id, { provider_event_id: providerEventId });
       await unit.markPaymentIntentPaid(orderReference, providerTransactionId, providerEventId);
       await unit.enqueue('transaction.state_changed', transaction.id, { from: 'AWAITING_PAYMENT', to: 'FUNDED' });
@@ -309,9 +321,18 @@ export class EscrowService {
         refundKobo = refund;
         disputeStatus = decision === 'REFUND' ? 'RESOLVED_REFUND' : 'RESOLVED_PARTIAL';
         await assertEscrowCovers(unit, transaction.id, refund);
-        await unit.writePosting(transaction.id, 'admin', refundPosting(refund, transaction.buyerFeeKobo));
-        await unit.updateState(transaction, state, actor.accountId, { refundedKobo: transaction.refundedKobo + refund });
-        await unit.enqueue('refund.requested', transaction.id, { amount_kobo: refund.toString(), resolution: resolution.trim() });
+        // Customer guarantee: a buyer who wins outright gets the fee back too.
+        // A split decision means both sides had a point, so the fee is kept.
+        const feeBack = state === 'REFUNDED' ? transaction.buyerFeeKobo : 0n;
+        await unit.writePosting(transaction.id, 'admin', feeBack > 0n
+          ? refundPosting(refund, 0n, feeBack)
+          : refundPosting(refund, transaction.buyerFeeKobo));
+        await unit.updateState(transaction, state, actor.accountId, { refundedKobo: transaction.refundedKobo + refund, buyerFeeRefundedKobo: feeBack });
+        await unit.enqueue('refund.requested', transaction.id, {
+          amount_kobo: (refund + feeBack).toString(),
+          buyer_fee_refunded_kobo: feeBack.toString(),
+          resolution: resolution.trim(),
+        });
         if (state === 'PARTIALLY_REFUNDED') {
           partialRefundState = state;
           await unit.appendEvent(transaction.id, state, 'admin', actor.accountId, resolution.trim());
@@ -333,5 +354,84 @@ export class EscrowService {
       );
       return { transaction_id: transaction.id, state, refund_kobo: refundKobo?.toString() ?? null };
     }, idempotency);
+  }
+
+  /**
+   * SHIPPED -> DELIVERED, by either party. Delivery is the moment the 48h
+   * release promise starts: from here, silence releases the funds and the
+   * buyer is reminded 24h, 6h and 1h before that happens.
+   */
+  async recordDelivery(transactionId: string, accountId: string, note?: string, idempotency?: IdempotencyContext): Promise<{ transaction_id: string; state: TransactionState }> {
+    return this.repository.transaction(async (unit) => {
+      const transaction = await unit.findTransactionForUpdate(transactionId);
+      if (!transaction) throw new ResourceNotFoundError();
+      const kind = partyRole(transaction, accountId);
+      if (transaction.state !== 'SHIPPED') throw new ValidationError('Delivery can only be recorded for a shipped transaction');
+      if (await unit.hasOpenDispute(transaction.id)) throw new ValidationError('A disputed transaction cannot be marked delivered');
+      assertTransition(transaction.state, 'DELIVERED');
+      await unit.updateState(transaction, 'DELIVERED', accountId, { autoReleaseHours: config.AUTO_RELEASE_HOURS });
+      await unit.appendEvent(transaction.id, 'DELIVERED', kind, accountId,
+        note ?? `Delivery recorded by the ${kind}. The buyer has ${config.AUTO_RELEASE_HOURS} hours to confirm or raise a problem.`);
+      await unit.enqueue('transaction.state_changed', transaction.id, { from: transaction.state, to: 'DELIVERED', release_window_hours: config.AUTO_RELEASE_HOURS });
+      return { transaction_id: transaction.id, state: 'DELIVERED' as const };
+    }, idempotency);
+  }
+
+  /**
+   * Customer guarantee: a funded deal the seller did not dispatch in time is
+   * refunded to the buyer in full, principal and buyer fee. Runs from the
+   * worker; returns false when the deal moved on or is no longer due.
+   */
+  async expireDispatch(transactionId: string): Promise<boolean> {
+    return this.repository.transaction(async (unit) => {
+      const transaction = await unit.findTransactionForUpdate(transactionId);
+      if (!transaction || !AWAITING_DISPATCH_STATES.has(transaction.state) || !transaction.dispatchDueAt) return false;
+      if (transaction.dispatchDueAt.getTime() > Date.now() || await unit.hasOpenDispute(transaction.id)) return false;
+      assertTransition(transaction.state, 'REFUNDED');
+      const principal = transaction.amountKobo - transaction.refundedKobo;
+      if (principal <= 0n) return false;
+      await assertEscrowCovers(unit, transaction.id, principal);
+      const feeBack = transaction.buyerFeeKobo;
+      await unit.writePosting(transaction.id, 'system', refundPosting(principal, 0n, feeBack));
+      await unit.updateState(transaction, 'REFUNDED', null, {
+        refundedKobo: transaction.refundedKobo + principal,
+        buyerFeeRefundedKobo: feeBack,
+        cancellationReason: 'Seller did not dispatch before the deadline',
+      });
+      await unit.appendEvent(transaction.id, 'REFUNDED', 'system', null,
+        `Not dispatched within ${transaction.dispatchDays} day${transaction.dispatchDays === 1 ? '' : 's'}. Buyer refunded in full, fee included.`);
+      await unit.enqueue('refund.requested', transaction.id, {
+        amount_kobo: (principal + feeBack).toString(),
+        buyer_fee_refunded_kobo: feeBack.toString(),
+        reason: 'dispatch_deadline',
+      });
+      await unit.enqueue('transaction.state_changed', transaction.id, { from: transaction.state, to: 'REFUNDED', reason: 'dispatch_deadline' });
+      return true;
+    });
+  }
+
+  /**
+   * Queues one reminder. The stage update and the outbox row commit together,
+   * so a reminder is sent once even if two workers race.
+   */
+  async queueReminder(candidate: ReminderCandidate): Promise<boolean> {
+    return this.repository.transaction(async (unit) => {
+      const transaction = await unit.findTransactionForUpdate(candidate.transactionId);
+      if (!transaction) return false;
+      const stillApplies = candidate.kind === 'release'
+        ? (transaction.state === 'DELIVERED' || transaction.state === 'BUYER_INSPECTION') && transaction.autoReleaseAt !== null
+        : AWAITING_DISPATCH_STATES.has(transaction.state) && transaction.dispatchDueAt !== null;
+      if (!stillApplies) return false;
+      if (!(await unit.advanceReminderStage(transaction.id, candidate.kind, candidate.stage))) return false;
+      const dueAt = candidate.kind === 'release' ? transaction.autoReleaseAt! : transaction.dispatchDueAt!;
+      await unit.enqueue('transaction.reminder', transaction.id, {
+        kind: candidate.kind,
+        stage: candidate.stage,
+        due_at: dueAt.toISOString(),
+        hours_left: Math.max(0, Math.round((dueAt.getTime() - Date.now()) / 3_600_000)),
+        ...(candidate.kind === 'release' ? { reminder_hours: RELEASE_REMINDER_HOURS[candidate.stage - 1] } : {}),
+      });
+      return true;
+    });
   }
 }

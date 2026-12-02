@@ -13,12 +13,37 @@ export interface EscrowTransaction {
   sellerFeeKobo: bigint;
   refundedKobo: bigint;
   autoReleaseAt: Date | null;
+  /** Seller-chosen dispatch window, 1-7 days. */
+  dispatchDays: number;
+  /** Set when funding is confirmed; null before that. */
+  dispatchDueAt: Date | null;
   /**
    * Whether the seller agreed to a before/after condition-photo pair. When set,
    * the move into AWAITING_PAYMENT is refused until an ITEM_BEFORE_TRANSACTION
    * exists, so the flag has to be readable inside the transition transaction.
    */
   photosEnabled: boolean;
+}
+
+export interface StateUpdateOptions {
+  refundedKobo?: bigint;
+  payoutAuthorised?: boolean;
+  cancellationReason?: string;
+  /** Starts (or restarts) the automatic-release clock this many hours from now. */
+  autoReleaseHours?: number;
+  /** Starts the dispatch clock: now + the transaction's dispatch_days. */
+  startDispatchClock?: boolean;
+  /** Buyer fee returned under the customer guarantee, added to the running total. */
+  buyerFeeRefundedKobo?: bigint;
+}
+
+export type ReminderKind = 'release' | 'dispatch';
+
+export interface ReminderCandidate {
+  transactionId: string;
+  kind: ReminderKind;
+  /** 1-based stage that is due now. */
+  stage: number;
 }
 
 export interface EscrowUnitOfWork {
@@ -37,7 +62,7 @@ export interface EscrowUnitOfWork {
     transaction: EscrowTransaction,
     to: TransactionState,
     actorAccountId: string | null,
-    options?: { refundedKobo?: bigint; payoutAuthorised?: boolean; cancellationReason?: string; autoReleaseHours?: number },
+    options?: StateUpdateOptions,
   ): Promise<void>;
   writePosting(transactionId: string, actor: string, legs: readonly LedgerLeg[]): Promise<void>;
   appendEvent(transactionId: string, state: TransactionState, actor: string, actorAccountId: string | null, note?: string): Promise<void>;
@@ -48,9 +73,13 @@ export interface EscrowUnitOfWork {
   writeAudit(actorId: string, action: string, targetId: string, before: Record<string, unknown>, after: Record<string, unknown>): Promise<void>;
   claimProviderEvent(provider: string, eventId: string): Promise<boolean>;
   markPaymentIntentPaid(orderReference: string, providerTransactionId: string, providerEventId: string): Promise<void>;
+  /** Records that reminder `stage` of `kind` was sent, only if it advances the stage. */
+  advanceReminderStage(transactionId: string, kind: ReminderKind, stage: number): Promise<boolean>;
 }
 
 export interface EscrowRepository {
   transaction<T>(work: (unit: EscrowUnitOfWork) => Promise<T>, idempotency?: IdempotencyContext): Promise<T>;
   findDueAutoReleases(limit: number): Promise<string[]>;
+  findDueDispatchExpiries(limit: number): Promise<string[]>;
+  findDueReminders(limit: number): Promise<ReminderCandidate[]>;
 }

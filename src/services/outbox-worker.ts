@@ -4,7 +4,7 @@ import { ResendEmailAdapter, WhatsAppCloudAdapter } from '../adapters/notificati
 import { PostgresEscrowRepository } from '../repositories/postgres-escrow-repository.js';
 import { EscrowService } from './escrow-service.js';
 import { decryptSecret } from '../auth/secret-payload.js';
-import { APPLICATION_SECRET } from '../config.js';
+import { APPLICATION_SECRET, config } from '../config.js';
 import { NombaAdapter } from '../adapters/nomba.js';
 import { PayoutService } from './payout-service.js';
 import { findOpenPaymentIntents, reconcilePayments } from './payment-reconciler.js';
@@ -353,6 +353,7 @@ export class OutboxWorker {
       'transaction.evidence_added',
       'transaction.dispute_response_added',
       'transaction.refund_update',
+      'transaction.reminder',
     ].includes(event.topic)) {
       if (!event.transaction_id) throw new Error('Transaction event has no transaction id');
       const transaction = await this.pool.query<{ reference: string; state: string; buyer_account_id: string; seller_account_id: string; buyer_phone: string | null; seller_phone: string | null; buyer_email: string; seller_email: string; buyer_consent: boolean; seller_consent: boolean }>(
@@ -367,7 +368,19 @@ export class OutboxWorker {
       );
       const row = transaction.rows[0];
       if (!row) throw new Error('Transaction notification target no longer exists');
-      const detail = event.topic === 'transaction.disputed'
+      const lagosTime = (iso: unknown) => typeof iso === 'string'
+        ? new Date(iso).toLocaleString('en-NG', { timeZone: 'Africa/Lagos', weekday: 'short', hour: 'numeric', minute: '2-digit' })
+        : 'soon';
+      const isReminder = event.topic === 'transaction.reminder';
+      const reminderKind = isReminder ? event.payload.kind : null;
+      const dispatchRefund = event.topic === 'transaction.state_changed' && event.payload.reason === 'dispatch_deadline';
+      const detail = reminderKind === 'release'
+        ? `${row.reference}: about ${event.payload.hours_left}h left to check your item. If you do nothing, payment goes to the seller at ${lagosTime(event.payload.due_at)}. Something wrong? Raise it before then.`
+        : reminderKind === 'dispatch'
+          ? `${row.reference}: please dispatch by ${lagosTime(event.payload.due_at)}. If it is not dispatched by then, the buyer is refunded in full automatically.`
+        : dispatchRefund
+          ? `${row.reference} was not dispatched in time, so the buyer is being refunded in full, including the Verispon fee.`
+        : event.topic === 'transaction.disputed'
         ? 'A dispute has been opened. This pauses payout; it is not a refund.'
         : event.topic === 'transaction.funded'
           ? `The buyer has paid for ${row.reference}. Prepare the item in Verispon.`
@@ -378,7 +391,11 @@ export class OutboxWorker {
         { accountId: row.buyer_account_id, phone: row.buyer_phone, email: row.buyer_email, consent: row.buyer_consent },
         { accountId: row.seller_account_id, phone: row.seller_phone, email: row.seller_email, consent: row.seller_consent },
       ];
-      const recipients = event.topic === 'transaction.funded' || event.topic === 'transaction.disputed'
+      const recipients = reminderKind === 'release'
+        ? allRecipients.filter((recipient) => recipient.accountId === row.buyer_account_id)
+        : reminderKind === 'dispatch'
+          ? allRecipients.filter((recipient) => recipient.accountId === row.seller_account_id)
+        : event.topic === 'transaction.funded' || event.topic === 'transaction.disputed'
         ? allRecipients.filter((recipient) => recipient.accountId === row.seller_account_id)
         : event.topic === 'transaction.refund_update'
           ? allRecipients.filter((recipient) => recipient.accountId === row.buyer_account_id)
@@ -391,7 +408,9 @@ export class OutboxWorker {
             : event.topic === 'transaction.refund_update' ? 'refund_update'
             : 'transaction_update';
         const templateParameters = templateKey === 'transaction_update'
-          ? [row.reference, row.state.replaceAll('_', ' ').toLowerCase()]
+          ? [row.reference, reminderKind === 'release' ? 'waiting for you to confirm delivery'
+            : reminderKind === 'dispatch' ? 'waiting for dispatch'
+            : row.state.replaceAll('_', ' ').toLowerCase()]
           : [row.reference];
         const delivered = recipient.consent && recipient.phone
           ? await this.sendWhatsAppIfAllowed(recipient.phone, `Verispon: ${detail}`, {
@@ -399,7 +418,10 @@ export class OutboxWorker {
               fallbackTemplate: registeredWhatsAppTemplate(templateKey, templateParameters),
             })
           : false;
-        if (!delivered) await this.email.send(recipient.email, 'Verispon transaction update', detail);
+        const subject = reminderKind === 'release' ? `Check your item: ${row.reference}`
+          : reminderKind === 'dispatch' ? `Dispatch deadline: ${row.reference}`
+          : 'Verispon transaction update';
+        if (!delivered) await this.email.send(recipient.email, subject, detail);
       }));
       return;
     }
@@ -446,11 +468,26 @@ export async function runWorkers(pool: Pool): Promise<void> {
   };
   const autoRelease = async () => {
     try {
-      if (!Number(process.env.AUTO_RELEASE_HOURS)) return;
+      if (!config.AUTO_RELEASE_HOURS) return;
       const repository = new PostgresEscrowRepository();
       const due = await repository.findDueAutoReleases(50);
       for (const transactionId of due) await escrow.autoRelease(transactionId);
     } catch (error) { console.error('Auto-release batch failed', error); }
+  };
+  const expireDispatch = async () => {
+    try {
+      const repository = new PostgresEscrowRepository();
+      const due = await repository.findDueDispatchExpiries(50);
+      for (const transactionId of due) {
+        if (await escrow.expireDispatch(transactionId)) console.info('Dispatch deadline refund issued', { transactionId });
+      }
+    } catch (error) { console.error('Dispatch-deadline batch failed', error); }
+  };
+  const remind = async () => {
+    try {
+      const repository = new PostgresEscrowRepository();
+      for (const candidate of await repository.findDueReminders(100)) await escrow.queueReminder(candidate);
+    } catch (error) { console.error('Reminder batch failed', error); }
   };
   const cleanup = async () => {
     try {
@@ -474,10 +511,14 @@ export async function runWorkers(pool: Pool): Promise<void> {
 
   await drain();
   await autoRelease();
+  await expireDispatch();
+  await remind();
   await cleanup();
   await reportStaleTransactions();
   setInterval(() => { void drain(); }, 5_000);
   setInterval(() => { void autoRelease(); }, 60_000);
+  setInterval(() => { void expireDispatch(); }, 60_000);
+  setInterval(() => { void remind(); }, 5 * 60_000);
   setInterval(() => { void reconcile(); }, 3 * 60_000);
   setInterval(() => { void cleanup(); }, 5 * 60_000);
   setInterval(() => { void reportStaleTransactions(); }, 60 * 60_000);

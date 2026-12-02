@@ -68,18 +68,33 @@ export function releasePosting(principalKobo: bigint, sellerFeeKobo: bigint): Le
  * that is never discharged. It is reclassified into `platform_equity` in the
  * same posting, so the refund is a single balanced entry and the ledger has one
  * answer about where the fee ended up.
+ *
+ * Under the customer guarantee the fee is instead handed back when the buyer
+ * was wronged (seller missed the dispatch deadline, or lost a dispute):
+ * `refundedBuyerFeeKobo` moves it out of revenue into the refund payable, so
+ * the buyer receives principal + fee. A fee is retained or refunded, never both.
  */
-export function refundPosting(refundKobo: bigint, retainedBuyerFeeKobo: bigint = 0n): LedgerLeg[] {
+export function refundPosting(refundKobo: bigint, retainedBuyerFeeKobo: bigint = 0n, refundedBuyerFeeKobo: bigint = 0n): LedgerLeg[] {
   if (refundKobo <= 0n) {
     throw new RangeError('A refund must move a positive amount');
   }
   if (retainedBuyerFeeKobo < 0n) {
     throw new RangeError('A retained fee cannot be negative');
   }
+  if (refundedBuyerFeeKobo < 0n) {
+    throw new RangeError('A refunded fee cannot be negative');
+  }
+  if (retainedBuyerFeeKobo > 0n && refundedBuyerFeeKobo > 0n) {
+    throw new RangeError('A buyer fee is either retained or refunded, not both');
+  }
   const legs: LedgerLeg[] = [
     { account: 'escrow_cash', direction: 'D', amountKobo: refundKobo, memo: 'Escrow principal refunded' },
     { account: 'refund_payable', direction: 'C', amountKobo: refundKobo, memo: 'Refund payable to buyer' },
   ];
+  if (refundedBuyerFeeKobo > 0n) {
+    legs.push({ account: 'buyer_fee_revenue', direction: 'D', amountKobo: refundedBuyerFeeKobo, memo: 'Buyer fee returned under the customer guarantee' });
+    legs.push({ account: 'refund_payable', direction: 'C', amountKobo: refundedBuyerFeeKobo, memo: 'Buyer fee payable back to the buyer' });
+  }
   if (retainedBuyerFeeKobo > 0n) {
     legs.push({ account: 'buyer_fee_revenue', direction: 'D', amountKobo: retainedBuyerFeeKobo, memo: 'Buyer fee earned at funding is retained' });
     legs.push({ account: 'platform_equity', direction: 'C', amountKobo: retainedBuyerFeeKobo, memo: 'Retained buyer fee recognised as platform equity' });

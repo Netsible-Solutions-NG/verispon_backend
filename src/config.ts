@@ -19,7 +19,9 @@ export const configSchema = z.object({
   WEB_ORIGIN: z.string().url().default(process.env.NODE_ENV === 'production' ? 'https://verispon.app' : 'http://localhost:3000'),
   AUTO_RELEASE_HOURS: z.preprocess(
     (value) => value === '' || value === undefined ? undefined : value,
-    z.coerce.number().positive().max(720).optional(),
+    // 48h is the public release promise. Override only for testing; changing it
+    // in production also means changing the site, the bot copy and the Terms.
+    z.coerce.number().positive().max(720).default(48),
   ),
   ENABLE_WORKERS: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   CLOUDINARY_CLOUD_NAME: optionalString,

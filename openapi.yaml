@@ -244,6 +244,12 @@ paths:
                 initiator_role: { type: string, enum: [BUYER, SELLER] }
                 counterparty_reference: { type: string, minLength: 1, maxLength: 32 }
                 photos_enabled: { type: boolean, default: false }
+                dispatch_days:
+                  type: integer
+                  minimum: 1
+                  maximum: 7
+                  default: 3
+                  description: Days the seller has to dispatch after payment. If missed, the buyer is refunded in full, fee included.
                 delivery: { $ref: "#/components/schemas/DeliveryInput" }
       responses:
         "201":
@@ -277,6 +283,10 @@ paths:
     post:
       tags: [Transactions]
       summary: Request a client-allowed state transition
+      description: >-
+        `DELIVERED` may be requested by either party once the transaction is `SHIPPED`.
+        It starts the 48-hour release window: if the buyer neither confirms nor disputes,
+        funds are released automatically, with reminders 24h, 6h and 1h before.
       security: [{ SessionCookie: [] }]
       parameters:
         - in: path
@@ -609,6 +619,7 @@ components:
         state: { $ref: "#/components/schemas/TransactionState" }
         amount_kobo: { type: integer }
         photos_enabled: { type: boolean }
+        dispatch_days: { type: integer, minimum: 1, maximum: 7 }
         delivery:
           oneOf:
             - type: "null"

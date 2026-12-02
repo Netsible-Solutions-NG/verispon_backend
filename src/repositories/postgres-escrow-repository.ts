@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient, QueryResultRow } from 'pg';
 import { assertBalanced } from '../domain/ledger.js';
 import type { LedgerLeg } from '../domain/ledger.js';
-import type { TransactionState } from '../domain/escrow.js';
+import { dueDispatchWarningStage, dueReleaseReminderStage, type TransactionState } from '../domain/escrow.js';
 import { requirePool } from '../db/pool.js';
 import { beginIdempotentTransaction, type IdempotencyContext } from '../db/idempotency.js';
-import type { EscrowRepository, EscrowTransaction, EscrowUnitOfWork } from './escrow-repository.js';
+import type { EscrowRepository, EscrowTransaction, EscrowUnitOfWork, ReminderCandidate, ReminderKind, StateUpdateOptions } from './escrow-repository.js';
 
 interface TransactionRow extends QueryResultRow {
   id: string;
@@ -19,6 +19,8 @@ interface TransactionRow extends QueryResultRow {
   refunded_kobo: string;
   auto_release_at: Date | null;
   photos_enabled: boolean;
+  dispatch_days: number;
+  dispatch_due_at: Date | null;
 }
 
 function mapTransaction(row: TransactionRow): EscrowTransaction {
@@ -33,6 +35,8 @@ function mapTransaction(row: TransactionRow): EscrowTransaction {
     sellerFeeKobo: BigInt(row.seller_fee_kobo),
     refundedKobo: BigInt(row.refunded_kobo),
     autoReleaseAt: row.auto_release_at,
+    dispatchDays: Number(row.dispatch_days),
+    dispatchDueAt: row.dispatch_due_at,
     photosEnabled: row.photos_enabled,
   };
 }
@@ -42,7 +46,7 @@ class PostgresEscrowUnitOfWork implements EscrowUnitOfWork {
 
   async findTransactionForUpdate(id: string): Promise<EscrowTransaction | null> {
     const result = await this.client.query<TransactionRow>(
-      'select id, reference, state, buyer_account_id, seller_account_id, amount_kobo, buyer_fee_kobo, seller_fee_kobo, refunded_kobo, auto_release_at, photos_enabled from transactions where id = $1 for update',
+      'select id, reference, state, buyer_account_id, seller_account_id, amount_kobo, buyer_fee_kobo, seller_fee_kobo, refunded_kobo, auto_release_at, photos_enabled, dispatch_days, dispatch_due_at from transactions where id = $1 for update',
       [id],
     );
     return result.rows[0] ? mapTransaction(result.rows[0]) : null;
@@ -83,7 +87,7 @@ class PostgresEscrowUnitOfWork implements EscrowUnitOfWork {
     transaction: EscrowTransaction,
     to: TransactionState,
     actorAccountId: string | null,
-    options: { refundedKobo?: bigint; payoutAuthorised?: boolean; cancellationReason?: string; autoReleaseHours?: number } = {},
+    options: StateUpdateOptions = {},
   ): Promise<void> {
     // Every parameter is cast explicitly. node-pg sends every value as text,
     // and PostgreSQL resolves an uncast parameter from context: `$2` used
@@ -99,12 +103,26 @@ class PostgresEscrowUnitOfWork implements EscrowUnitOfWork {
            auto_release_at = case when $7::integer is null then auto_release_at else now() + ($7::integer * interval '1 hour') end,
            cancelled_at = case when $2::transaction_state = 'CANCELLED' then now() else cancelled_at end,
            cancellation_reason = coalesce($5::text, cancellation_reason),
+           dispatch_due_at = case when $8::boolean then now() + (dispatch_days * interval '1 day') else dispatch_due_at end,
+           buyer_fee_refunded_kobo = buyer_fee_refunded_kobo + coalesce($9::bigint, 0),
+           release_reminder_stage = case when $7::integer is null then release_reminder_stage else 0 end,
            updated_at = now()
        where id = $1::uuid and state = $6::transaction_state`,
       [transaction.id, to, options.payoutAuthorised ?? false, options.refundedKobo?.toString() ?? null,
-        options.cancellationReason ?? null, transaction.state, options.autoReleaseHours ?? null],
+        options.cancellationReason ?? null, transaction.state, options.autoReleaseHours ?? null,
+        options.startDispatchClock ?? false, options.buyerFeeRefundedKobo?.toString() ?? null],
     );
     void actorAccountId;
+  }
+
+  async advanceReminderStage(transactionId: string, kind: ReminderKind, stage: number): Promise<boolean> {
+    const column = kind === 'release' ? 'release_reminder_stage' : 'dispatch_warning_stage';
+    const result = await this.client.query(
+      `update transactions set ${column} = $2::smallint, updated_at = now()
+       where id = $1::uuid and ${column} < $2::smallint`,
+      [transactionId, stage],
+    );
+    return result.rowCount !== 0;
   }
 
   async writePosting(transactionId: string, actor: string, legs: readonly LedgerLeg[]): Promise<void> {
@@ -210,11 +228,55 @@ export class PostgresEscrowRepository implements EscrowRepository {
   async findDueAutoReleases(limit: number): Promise<string[]> {
     const result = await requirePool().query<{ id: string }>(
       `select t.id from transactions t
-       where t.state = 'BUYER_INSPECTION' and t.auto_release_at <= now()
+       where t.state in ('DELIVERED', 'BUYER_INSPECTION') and t.auto_release_at <= now()
          and not exists (select 1 from disputes d where d.transaction_id = t.id and d.status in ('OPEN', 'UNDER_REVIEW'))
        order by t.auto_release_at asc limit $1`,
       [limit],
     );
     return result.rows.map((row) => row.id);
+  }
+
+  async findDueDispatchExpiries(limit: number): Promise<string[]> {
+    const result = await requirePool().query<{ id: string }>(
+      `select t.id from transactions t
+       where t.state in ('FUNDED', 'SELLER_PROCESSING') and t.dispatch_due_at <= now()
+         and not exists (select 1 from disputes d where d.transaction_id = t.id and d.status in ('OPEN', 'UNDER_REVIEW'))
+       order by t.dispatch_due_at asc limit $1`,
+      [limit],
+    );
+    return result.rows.map((row) => row.id);
+  }
+
+  /**
+   * Candidates are read here and the stage worked out in code, so the reminder
+   * schedule lives in one place (domain/escrow.ts) rather than in SQL too.
+   */
+  async findDueReminders(limit: number): Promise<ReminderCandidate[]> {
+    const result = await requirePool().query<{
+      id: string; state: TransactionState; auto_release_at: Date | null; release_reminder_stage: number;
+      dispatch_due_at: Date | null; dispatch_days: number; dispatch_warning_stage: number;
+    }>(
+      `select id, state, auto_release_at, release_reminder_stage, dispatch_due_at, dispatch_days, dispatch_warning_stage
+         from transactions
+        where (state in ('DELIVERED', 'BUYER_INSPECTION') and auto_release_at > now()
+                 and auto_release_at <= now() + interval '24 hours' and release_reminder_stage < 3)
+           or (state in ('FUNDED', 'SELLER_PROCESSING') and dispatch_due_at > now() and dispatch_warning_stage < 2)
+        order by coalesce(auto_release_at, dispatch_due_at) asc limit $1`,
+      [limit],
+    );
+    const now = Date.now();
+    const due: ReminderCandidate[] = [];
+    for (const row of result.rows) {
+      if ((row.state === 'DELIVERED' || row.state === 'BUYER_INSPECTION') && row.auto_release_at) {
+        const stage = dueReleaseReminderStage((row.auto_release_at.getTime() - now) / 3_600_000, Number(row.release_reminder_stage));
+        if (stage) due.push({ transactionId: row.id, kind: 'release', stage });
+      } else if (row.dispatch_due_at) {
+        const windowMs = Number(row.dispatch_days) * 86_400_000;
+        const elapsed = 1 - (row.dispatch_due_at.getTime() - now) / windowMs;
+        const stage = dueDispatchWarningStage(elapsed, Number(row.dispatch_warning_stage));
+        if (stage) due.push({ transactionId: row.id, kind: 'dispatch', stage });
+      }
+    }
+    return due;
   }
 }

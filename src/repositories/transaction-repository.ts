@@ -1,7 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { calculateFees, koboToJson, parseKobo } from '../domain/money.js';
-import { allowedTransitions, ENGINE_ONLY_STATES, type TransactionState } from '../domain/escrow.js';
+import { allowedTransitions, DISPATCH_DAYS_DEFAULT, ENGINE_ONLY_STATES, type TransactionState } from '../domain/escrow.js';
 import { checkoutExpiresAt, newCheckoutToken } from '../domain/checkout.js';
 import { assignTransactionParties } from '../domain/transaction-parties.js';
 import { beginIdempotentTransaction, type IdempotencyContext } from '../db/idempotency.js';
@@ -87,6 +87,9 @@ function clientActions(
   const actions: Array<{ id: string; to: TransactionState; label: string }> = allowedTransitions(state)
     .filter((next) => !ENGINE_ONLY_STATES.has(next) && permitted.includes(next))
     .map((next) => ({ id: next, to: next, label: next.replaceAll('_', ' ').toLowerCase() }));
+  if (state === 'SHIPPED' && !hasDispute) {
+    actions.push({ id: 'DELIVERED', to: 'DELIVERED', label: role === 'buyer' ? "i've received it" : 'mark delivered' });
+  }
   if (role === 'buyer' && !hasDispute && allowedTransitions(state).includes('DISPUTED')) {
     actions.push({ id: 'RAISE_DISPUTE', to: 'DISPUTED', label: 'raise dispute' });
   }
@@ -111,6 +114,7 @@ export class PostgresTransactionRepository {
         delivery_window?: string;
       };
       photosEnabled?: boolean;
+      dispatchDays?: number;
     },
     idempotency: IdempotencyContext,
   ): Promise<Record<string, unknown>> {
@@ -161,8 +165,8 @@ export class PostgresTransactionRepository {
              id, reference, title, description, buyer_account_id, buyer_name, buyer_reference,
              seller_account_id, seller_name, seller_reference, amount_kobo, buyer_fee_kobo, seller_fee_kobo,
              photos_enabled, checkout_token, checkout_expires_at, delivery_method, pickup_address,
-             destination_address, delivery_window
-           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+             destination_address, delivery_window, dispatch_days
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
            returning created_at`,
           [id, reference, input.title.trim(), input.description?.trim() ?? null,
             buyer.id, buyer.name, buyer.reference,
@@ -170,7 +174,8 @@ export class PostgresTransactionRepository {
             amountKobo.toString(), fees.buyerFeeKobo.toString(), fees.sellerFeeKobo.toString(),
             input.photosEnabled ?? false, checkoutToken, checkoutDeadline.toISOString(),
             input.delivery?.method ?? null, input.delivery?.pickup_address ?? null,
-            input.delivery?.destination_address ?? null, input.delivery?.delivery_window ?? null],
+            input.delivery?.destination_address ?? null, input.delivery?.delivery_window ?? null,
+            input.dispatchDays ?? DISPATCH_DAYS_DEFAULT],
         );
         await client.query(
           `insert into transaction_events (transaction_id, state, actor, actor_account_id, note)
@@ -186,6 +191,7 @@ export class PostgresTransactionRepository {
           id, reference, title: input.title.trim(), description: input.description?.trim() ?? null,
           state: 'CREATED', amount_kobo: koboToJson(amountKobo),
           photos_enabled: input.photosEnabled ?? false,
+          dispatch_days: input.dispatchDays ?? DISPATCH_DAYS_DEFAULT,
           delivery: input.delivery ? {
             method: input.delivery.method,
             pickup_address: input.delivery.pickup_address ?? null,

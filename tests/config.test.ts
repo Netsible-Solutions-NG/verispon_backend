@@ -2,13 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configSchema } from '../src/config.js';
 
 describe('configuration', () => {
-  it('accepts an unset inspection window and a plain verified Resend sender', () => {
+  it('defaults an unset inspection window to the 48h promise and accepts a plain verified Resend sender', () => {
     const result = configSchema.parse({
       AUTO_RELEASE_HOURS: '',
       RESEND_FROM_EMAIL: 'notifications@verispon.com',
     });
 
-    expect(result.AUTO_RELEASE_HOURS).toBeUndefined();
+    expect(result.AUTO_RELEASE_HOURS).toBe(48);
     expect(result.RESEND_FROM_EMAIL).toBe('notifications@verispon.com');
   });
 
