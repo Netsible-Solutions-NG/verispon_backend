@@ -40,7 +40,11 @@ export const configSchema = z.object({
   API_ORIGIN: optionalUrl,
   SESSION_SAME_SITE: z.preprocess((value) => value === '' ? undefined : value, z.enum(['lax', 'none']).optional()),
   NOMBA_API_BASE_URL: z.preprocess((value) => value === '' ? undefined : value, z.string().url().default('https://api.nomba.com')),
+  // The PARENT business account: sent as the accountId header on every call, including token issue.
   NOMBA_ACCOUNT_ID: z.preprocess((value) => value === '' ? undefined : value, z.string().uuid().optional()),
+  // Optional sub-account that holds escrow funds: checkouts deposit into it,
+  // payouts and refunds transfer out of it, and lookups query it.
+  NOMBA_SUBACCOUNT_ID: z.preprocess((value) => value === '' ? undefined : value, z.string().uuid().optional()),
   NOMBA_CLIENT_ID: optionalString,
   NOMBA_CLIENT_SECRET: optionalString,
   NOMBA_WEBHOOK_SECRET: optionalString,

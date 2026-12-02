@@ -32,6 +32,8 @@ services:
         sync: false
       - key: NOMBA_ACCOUNT_ID
         sync: false
+      - key: NOMBA_SUBACCOUNT_ID
+        sync: false
       - key: NOMBA_CLIENT_ID
         sync: false
       - key: NOMBA_CLIENT_SECRET

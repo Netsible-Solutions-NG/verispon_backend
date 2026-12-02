@@ -59,8 +59,15 @@ export class NombaAdapter {
     return verifyNombaSignature(payload, config.NOMBA_WEBHOOK_SECRET, signatureHeader, timestampHeader);
   }
 
+  /** Single-transaction lookup: the sub-account's own endpoint when escrow runs in a sub-account. */
+  private singleTransactionPath(): string {
+    return config.NOMBA_SUBACCOUNT_ID
+      ? `/v1/transactions/accounts/${config.NOMBA_SUBACCOUNT_ID}/single`
+      : '/v1/transactions/accounts/single';
+  }
+
   async verifyTransaction(orderReference: string): Promise<NombaVerifiedTransaction> {
-    const url = new URL('/v1/transactions/accounts/single', config.NOMBA_API_BASE_URL);
+    const url = new URL(this.singleTransactionPath(), config.NOMBA_API_BASE_URL);
     url.searchParams.set('orderReference', orderReference);
     const result = await this.request<NombaEnvelope<NombaVerifiedTransaction>>(url.pathname + url.search, { method: 'GET' });
     if (result.code !== '00' || !result.data) throw new Error(`Nomba could not verify the payment: ${result.description ?? result.code}`);
@@ -68,7 +75,7 @@ export class NombaAdapter {
   }
 
   async verifyTransfer(merchantTxRef: string): Promise<NombaVerifiedTransaction> {
-    const url = new URL('/v1/transactions/accounts/single', config.NOMBA_API_BASE_URL);
+    const url = new URL(this.singleTransactionPath(), config.NOMBA_API_BASE_URL);
     url.searchParams.set('merchantTxRef', merchantTxRef);
     const result = await this.request<NombaEnvelope<NombaVerifiedTransaction>>(url.pathname + url.search, { method: 'GET' });
     if (result.code !== '00' || !result.data) throw new Error(`Nomba could not verify the transfer: ${result.description ?? result.code}`);
@@ -89,6 +96,8 @@ export class NombaAdapter {
           amount: this.formatNaira(input.amountKobo),
           currency: 'NGN',
           orderMetaData: { transaction_id: input.transactionId, verispon_reference: input.orderReference },
+          // Deposit into the escrow sub-account rather than the parent wallet.
+          ...(config.NOMBA_SUBACCOUNT_ID ? { accountId: config.NOMBA_SUBACCOUNT_ID } : {}),
         },
       }),
     });
@@ -116,7 +125,9 @@ export class NombaAdapter {
     merchantTxRef: string;
     narration: string;
   }): Promise<NombaTransferResult> {
-    const result = await this.request<NombaEnvelope<NombaTransferResult>>('/v2/transfers/bank', {
+    // From the sub-account when configured. Nomba must enable sub-account transfers first.
+    const path = config.NOMBA_SUBACCOUNT_ID ? `/v2/transfers/bank/${config.NOMBA_SUBACCOUNT_ID}` : '/v2/transfers/bank';
+    const result = await this.request<NombaEnvelope<NombaTransferResult>>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
