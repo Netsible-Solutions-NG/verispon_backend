@@ -13,7 +13,8 @@
     "admin:grant": "tsx scripts/grant-admin.ts",
     "admin:revoke": "tsx scripts/revoke-admin.ts",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "migrate": "tsx scripts/migrate.ts"
   },
   "engines": {
     "node": ">=22"

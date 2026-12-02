@@ -18,3 +18,41 @@ services:
         sync: false
       - key: ENABLE_WORKERS
         value: "true"
+      # The public 48h release promise. Change only with the site, bot and Terms.
+      - key: AUTO_RELEASE_HOURS
+        value: "48"
+      # Secrets: Render asks for each of these when the Blueprint is created.
+      - key: DATABASE_URL
+        sync: false
+      - key: API_ORIGIN
+        sync: false
+      - key: NOMBA_API_BASE_URL
+        sync: false
+      - key: NOMBA_ACCOUNT_ID
+        sync: false
+      - key: NOMBA_CLIENT_ID
+        sync: false
+      - key: NOMBA_CLIENT_SECRET
+        sync: false
+      - key: NOMBA_WEBHOOK_SECRET
+        sync: false
+      - key: META_WHATSAPP_TOKEN
+        sync: false
+      - key: META_WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: META_WEBHOOK_VERIFY_TOKEN
+        sync: false
+      - key: META_GRAPH_VERSION
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
