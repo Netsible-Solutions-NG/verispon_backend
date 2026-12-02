@@ -17,6 +17,9 @@ export const configSchema = z.object({
   DATABASE_CA_CERT: optionalString,
   SESSION_SECRET: optionalString.pipe(z.string().min(32).optional()),
   WEB_ORIGIN: z.string().url().default(process.env.NODE_ENV === 'production' ? 'https://verispon.app' : 'http://localhost:3000'),
+  // The standalone admin console (verispon_admin), deployed on its own origin.
+  // Its server sends this as Origin on state-changing calls; unset disables it.
+  ADMIN_ORIGIN: z.preprocess((value) => (value === '' ? undefined : value), z.string().url().optional()),
   AUTO_RELEASE_HOURS: z.preprocess(
     (value) => value === '' || value === undefined ? undefined : value,
     // 48h is the public release promise. Override only for testing; changing it

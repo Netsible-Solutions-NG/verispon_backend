@@ -10,6 +10,8 @@ import type { Pool } from 'pg';
 import { requireSameOrigin } from '../middleware/same-origin.js';
 import { beginIdempotentTransaction } from '../db/idempotency.js';
 import { withTransaction } from '../db/with-transaction.js';
+import type { ObjectStorage } from '../adapters/object-storage.js';
+import { createAdminInsightRouter } from './admin-insight-routes.js';
 import { disputeAgeHours, disputeDecisionDueAt, disputeSlaStatus, presentLockedTerms } from '../domain/dispute-deadlines.js';
 
 const resolveSchema = z.discriminatedUnion('decision', [
@@ -34,7 +36,7 @@ async function transactionIdForDispute(pool: Pool, disputeId: string): Promise<s
   return result.rows[0]?.transaction_id ?? null;
 }
 
-export function createAdminRouter(pool: Pool, auth: AuthService, escrow: EscrowService) {
+export function createAdminRouter(pool: Pool, auth: AuthService, escrow: EscrowService, storage: ObjectStorage | null = null) {
   const router = Router();
   router.use(requireAuth(auth));
   router.use((request, response, next) => {
@@ -294,6 +296,8 @@ export function createAdminRouter(pool: Pool, auth: AuthService, escrow: EscrowS
       response.status(200).json(result);
     } catch (error) { next(error); }
   });
+
+  router.use(createAdminInsightRouter(pool, storage));
 
   return router;
 }

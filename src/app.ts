@@ -113,7 +113,12 @@ export function createApp() {
     if (objectStorageConfigured()) {
       app.use('/api', createEvidenceRouter(auth, new EvidenceService(pool, new CloudinaryObjectStorage())));
     }
-    app.use('/api/admin', createAdminRouter(pool, auth, new EscrowService(new PostgresEscrowRepository())));
+    app.use('/api/admin', createAdminRouter(
+      pool,
+      auth,
+      new EscrowService(new PostgresEscrowRepository()),
+      objectStorageConfigured() ? new CloudinaryObjectStorage() : null,
+    ));
     app.use('/api/accounts/payout-destination', createPayoutDestinationRouter(pool, auth));
     app.use('/api/whatsapp', createWhatsAppRouter(pool, auth, new PostgresTransactionRepository(pool), new EscrowService(new PostgresEscrowRepository())));
     app.use('/api/internal/nomba', createNombaRouter(pool, new EscrowService(new PostgresEscrowRepository())));
