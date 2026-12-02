@@ -10,6 +10,7 @@ import type { Pool } from 'pg';
 import { requireSameOrigin } from '../middleware/same-origin.js';
 import { beginIdempotentTransaction } from '../db/idempotency.js';
 import { withTransaction } from '../db/with-transaction.js';
+import { disputeAgeHours, disputeDecisionDueAt, disputeSlaStatus, presentLockedTerms } from '../domain/dispute-deadlines.js';
 
 const resolveSchema = z.discriminatedUnion('decision', [
   z.object({ decision: z.literal('RELEASE'), resolution: z.string().trim().min(10).max(2000) }),
@@ -64,11 +65,26 @@ export function createAdminRouter(pool: Pool, auth: AuthService, escrow: EscrowS
     try {
       const result = await pool.query(
         `select d.id, d.transaction_id, d.reason, d.summary, d.status, d.opened_at,
-                t.reference, t.title, t.state, t.amount_kobo, t.buyer_name, t.seller_name
+                t.reference, t.title, t.state, t.amount_kobo, t.buyer_name, t.seller_name,
+                t.terms_snapshot, t.terms_locked_at
          from disputes d join transactions t on t.id = d.transaction_id
          where d.status in ('OPEN', 'UNDER_REVIEW') order by d.opened_at asc`,
       );
-      response.status(200).json({ disputes: result.rows.map((row) => ({ ...row, amount_kobo: Number(row.amount_kobo) })) });
+      const now = new Date();
+      const disputes = result.rows.map(({ terms_snapshot, terms_locked_at, ...row }) => ({
+        ...row,
+        amount_kobo: Number(row.amount_kobo),
+        decision_due_at: disputeDecisionDueAt(row.opened_at).toISOString(),
+        age_hours: disputeAgeHours(row.opened_at, now),
+        sla_status: disputeSlaStatus(row.opened_at, now),
+        locked_terms: presentLockedTerms(row.transaction_id, terms_snapshot, terms_locked_at),
+      }));
+      const summary = {
+        open: disputes.length,
+        at_risk: disputes.filter((d) => d.sla_status === 'at_risk').length,
+        overdue: disputes.filter((d) => d.sla_status === 'overdue').length,
+      };
+      response.status(200).json({ disputes, summary });
     } catch (error) { next(error); }
   });
 

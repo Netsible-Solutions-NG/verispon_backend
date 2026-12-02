@@ -5,6 +5,7 @@ import { allowedTransitions, DISPATCH_DAYS_DEFAULT, ENGINE_ONLY_STATES, type Tra
 import { checkoutExpiresAt, newCheckoutToken } from '../domain/checkout.js';
 import { assignTransactionParties } from '../domain/transaction-parties.js';
 import { beginIdempotentTransaction, type IdempotencyContext } from '../db/idempotency.js';
+import { disputeDecisionDueAt, presentLockedTerms } from '../domain/dispute-deadlines.js';
 
 export interface TransactionListItem {
   id: string;
@@ -59,6 +60,8 @@ interface TransactionRow extends QueryResultRow {
   checkout_token: string | null;
   checkout_expires_at: Date | null;
   checkout_opened_at: Date | null;
+  terms_snapshot: Record<string, unknown> | null;
+  terms_locked_at: Date | null;
   created_at: Date;
   updated_at: Date;
   payment_checkout_url?: string | null;
@@ -363,8 +366,10 @@ export class PostgresTransactionRepository {
         created_at: (item.created_at as Date).toISOString(),
         url: `/api/evidence/${row.id}/${item.id}`,
       })),
+      locked_terms: presentLockedTerms(row.id, row.terms_snapshot, row.terms_locked_at),
       dispute: dispute.rows[0] ? {
         ...dispute.rows[0],
+        decision_due_at: disputeDecisionDueAt(dispute.rows[0].opened_at as Date).toISOString(),
         refund_kobo: dispute.rows[0].refund_kobo === null ? null : safeKobo(String(dispute.rows[0].refund_kobo)),
         responses: disputeResponses.rows.map((response) => ({
           author_id: response.author_id,
