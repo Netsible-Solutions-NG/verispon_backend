@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { PostgresWhatsAppDraftStore } from '../repositories/whatsapp-draft-repository.js';
 import { Router } from 'express';
 import type { Request } from 'express';
 import type { Pool } from 'pg';
@@ -73,6 +74,7 @@ export function createWhatsAppRouter(
     accountId,
     allowOptOutConfirmation,
     serviceWindowExpiresAt,
+    interactive,
   ) => {
     await pool.query(
       `insert into outbox_events (topic, payload) values ('whatsapp.reply', $1)`,
@@ -82,9 +84,10 @@ export function createWhatsAppRouter(
         ...(accountId ? { account_id: accountId } : {}),
         ...(allowOptOutConfirmation ? { allow_opt_out_confirmation: true } : {}),
         ...(serviceWindowExpiresAt ? { service_window_expires_at: serviceWindowExpiresAt } : {}),
+        ...(interactive ? { interactive } : {}),
       })],
     );
-  });
+  }, new PostgresWhatsAppDraftStore(pool));
 
   router.get('/webhook', (request, response) => {
     const mode = request.query['hub.mode'];

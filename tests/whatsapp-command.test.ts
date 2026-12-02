@@ -261,6 +261,7 @@ describe('WhatsAppCommandService', () => {
       account.id,
       false,
       expect.any(String),
+      expect.objectContaining({ type: 'buttons' }),
     );
     expect(enqueue.mock.calls[0]?.[1]).not.toContain('₦10,000');
   });

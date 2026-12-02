@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { config } from '../config.js';
+import { toCloudInteractive, type WhatsAppInteractive } from '../domain/whatsapp-interactive.js';
 
 export class WhatsAppCloudAdapter {
   isConfigured(): boolean {
@@ -35,6 +36,31 @@ export class WhatsAppCloudAdapter {
       }),
     });
     if (!response.ok) throw new Error('WhatsApp send failed (' + response.status + ')');
+  }
+
+  /** Reply buttons or a list. Only valid inside the 24h customer service window. */
+  async sendInteractive(to: string, body: string, interactive: WhatsAppInteractive): Promise<void> {
+    if (!this.isConfigured()) throw new Error('Meta WhatsApp Cloud API is not configured');
+    const url = 'https://graph.facebook.com/'
+      + config.META_GRAPH_VERSION
+      + '/'
+      + config.META_WHATSAPP_PHONE_NUMBER_ID
+      + '/messages';
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + config.META_WHATSAPP_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to,
+        type: 'interactive',
+        interactive: toCloudInteractive(body, interactive),
+      }),
+    });
+    if (!response.ok) throw new Error('WhatsApp interactive send failed (' + response.status + ')');
   }
 
   async sendTemplate(

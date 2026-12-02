@@ -84,3 +84,43 @@ describe('WhatsApp outbox delivery', () => {
     });
   });
 });
+
+describe('WhatsApp interactive replies', () => {
+  const withButtons = {
+    id: '2',
+    topic: 'whatsapp.reply',
+    transaction_id: null,
+    payload: {
+      phone: '2348000000000',
+      text: 'Menu',
+      account_id: 'account-1',
+      interactive: { type: 'buttons', buttons: [{ id: 'NEW', title: 'New deal' }] },
+    },
+    attempts: 1,
+  };
+
+  it('sends buttons inside the 24-hour window', async () => {
+    const worker = await createWorker(new Date(), null);
+    const { WhatsAppCloudAdapter } = await import('../src/adapters/notifications.js');
+    const interactive = vi.spyOn(WhatsAppCloudAdapter.prototype, 'sendInteractive').mockResolvedValue(undefined);
+
+    await worker.deliver(withButtons);
+
+    expect(interactive).toHaveBeenCalledWith('2348000000000', 'Menu', {
+      type: 'buttons',
+      buttons: [{ id: 'NEW', title: 'New deal' }],
+    });
+    expect(worker.text).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the approved template outside the window', async () => {
+    const worker = await createWorker(new Date(Date.now() - 25 * 60 * 60 * 1000), null);
+    const { WhatsAppCloudAdapter } = await import('../src/adapters/notifications.js');
+    const interactive = vi.spyOn(WhatsAppCloudAdapter.prototype, 'sendInteractive').mockResolvedValue(undefined);
+
+    await worker.deliver(withButtons);
+
+    expect(interactive).not.toHaveBeenCalled();
+    expect(worker.template).toHaveBeenCalled();
+  });
+});

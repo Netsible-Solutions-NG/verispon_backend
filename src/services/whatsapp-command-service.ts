@@ -20,6 +20,9 @@ import {
   WhatsAppReplyService,
 } from './whatsapp-reply-service.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
+import { buttons, list, type WhatsAppInteractive } from '../domain/whatsapp-interactive.js';
+import { advanceDraft, naira, startDraft, type CreateRequest } from '../domain/whatsapp-deal-draft.js';
+import type { WhatsAppDraftStore } from '../repositories/whatsapp-draft-repository.js';
 
 export type WhatsAppIntent =
   | { type: 'help' }
@@ -28,6 +31,8 @@ export type WhatsAppIntent =
   | { type: 'confirm'; reference: string }
   | { type: 'dispute'; reference: string; reason: string; summary: string }
   | { type: 'start' | 'stop' }
+  | { type: 'menu' | 'new' }
+  | { type: 'deal'; reference: string }
   | { type: 'unknown' };
 
 export interface WhatsAppInboundMessage {
@@ -45,7 +50,16 @@ const REFERENCE = 'VSP-\\d{6}';
 const interactiveCommands = new Map<string, WhatsAppIntent>([
   ['HELP', { type: 'help' }],
   ['LIST', { type: 'list' }],
+  ['MENU', { type: 'menu' }],
+  ['NEW', { type: 'new' }],
 ]);
+
+/** Button and list-row ids. A reference rides in the id, e.g. DEAL:VSP-123456. */
+export const MENU_BUTTONS = buttons(
+  { id: 'NEW', title: 'New deal' },
+  { id: 'LIST', title: 'My deals' },
+  { id: 'HELP', title: 'Help' },
+);
 
 export function parseWhatsAppIntent(text: string): WhatsAppIntent {
   const normalized = text.trim();
@@ -54,6 +68,9 @@ export function parseWhatsAppIntent(text: string): WhatsAppIntent {
   if (command === 'LIST') return { type: 'list' };
   if (command === 'START') return { type: 'start' };
   if (command === 'STOP' || command === 'UNSUBSCRIBE') return { type: 'stop' };
+  if (/^(HI|HELLO|HEY|MENU|HOME)[!. ]*$/.test(command)) return { type: 'menu' };
+  // Not "create" or "sell": those are answers inside a draft (confirm, role).
+  if (/^(NEW|NEW DEAL|CREATE DEAL|START DEAL)$/.test(command)) return { type: 'new' };
 
   const simple = new RegExp(`^(STATUS|FEE|LINK|CONFIRM)\\s+(${REFERENCE})$`, 'i').exec(normalized);
   if (simple) {
@@ -137,7 +154,8 @@ export class WhatsAppCommandService {
     private readonly auth: Pick<AuthService, 'accountByPhone' | 'setWhatsAppPreference'>
       & Partial<Pick<AuthService, 'recordWhatsAppInbound'>>
       & Partial<Pick<AuthService, 'enforceWhatsAppRateLimit'>>,
-    private readonly transactions: Pick<PostgresTransactionRepository, 'list' | 'detail' | 'findIdByReferenceForParty'>,
+    private readonly transactions: Pick<PostgresTransactionRepository, 'list' | 'detail' | 'findIdByReferenceForParty'>
+      & Partial<Pick<PostgresTransactionRepository, 'create'>>,
     private readonly escrow: Pick<EscrowService, 'transition' | 'openDispute'>,
     private readonly enqueue: (
       phone: string,
@@ -145,7 +163,9 @@ export class WhatsAppCommandService {
       accountId?: string,
       allowOptOutConfirmation?: boolean,
       serviceWindowExpiresAt?: string,
+      interactive?: WhatsAppInteractive,
     ) => Promise<void>,
+    private readonly drafts?: WhatsAppDraftStore,
   ) {}
 
   async handle(message: WhatsAppInboundMessage): Promise<void> {
@@ -224,7 +244,8 @@ export class WhatsAppCommandService {
       return;
     }
     if (message.interactiveId) {
-      if (intent.type === 'unknown') {
+      // Draft buttons are answered by the draft (or told it expired) below.
+      if (intent.type === 'unknown' && !message.interactiveId.startsWith('DRAFT:')) {
         await this.enqueueReply(message.from, { kind: 'notice', notice: 'unknown' }, account.id, false, serviceWindowExpiresAt);
         return;
       }
@@ -242,8 +263,12 @@ export class WhatsAppCommandService {
     });
 
     try {
+      if (this.drafts) {
+        const handled = await this.handleDraft(message, intent, account, idempotency, serviceWindowExpiresAt);
+        if (handled) return;
+      }
       const result = await this.dispatch(intent, account, idempotency);
-      await this.enqueueReply(message.from, result, account.id, false, serviceWindowExpiresAt);
+      await this.enqueueReply(message.from, result, account.id, false, serviceWindowExpiresAt, this.attachments(result));
     } catch (error) {
       if (error instanceof IdempotencyConflictError) return;
       if (error instanceof ResourceNotFoundError) {
@@ -268,6 +293,7 @@ export class WhatsAppCommandService {
     accountId?: string,
     allowOptOutConfirmation = false,
     serviceWindowExpiresAt?: string,
+    interactive?: WhatsAppInteractive,
   ): Promise<void> {
     await this.enqueue(
       phone,
@@ -275,7 +301,148 @@ export class WhatsAppCommandService {
       accountId,
       allowOptOutConfirmation,
       serviceWindowExpiresAt,
+      ...(interactive ? [interactive] : []),
     );
+  }
+
+  /** Buttons or a list that go with a reply, so the next step is a tap, not a typed command. */
+  private attachments(reply: WhatsAppReplyData): WhatsAppInteractive | undefined {
+    if (reply.kind === 'menu' || reply.kind === 'help') return MENU_BUTTONS;
+    if (reply.kind === 'deals' && reply.rows.length) {
+      return list('Open a deal', [{
+        title: 'Open deals',
+        rows: reply.rows.slice(0, 10).map((row) => ({
+          id: `DEAL:${row.reference}`,
+          title: `${row.reference} · ${naira(row.amount_kobo)}`,
+          description: `${row.title} · ${row.state.replaceAll('_', ' ').toLowerCase()}`,
+        })),
+      }]);
+    }
+    if (reply.kind === 'deals') return buttons({ id: 'NEW', title: 'New deal' }, { id: 'MENU', title: 'Menu' });
+    if (reply.kind === 'status') {
+      const t = reply.transaction;
+      const options = [];
+      const payable = t.checkout !== null && ['CREATED', 'AWAITING_BUYER_VERIFICATION', 'AWAITING_PAYMENT'].includes(t.state);
+      if (payable) options.push({ id: `LINK:${t.reference}`, title: t.role === 'buyer' ? 'Pay now' : 'Payment link' });
+      options.push({ id: `FEE:${t.reference}`, title: 'My fee' });
+      options.push({ id: 'MENU', title: 'Menu' });
+      return buttons(...options);
+    }
+    if (reply.kind === 'fee' || reply.kind === 'link' || reply.kind === 'transition') {
+      const reference = reply.kind === 'transition' ? reply.reference : reply.transaction.reference;
+      return buttons({ id: `DEAL:${reference}`, title: 'Deal status' }, { id: 'MENU', title: 'Menu' });
+    }
+    if (reply.kind === 'notice' && reply.notice === 'unknown') return MENU_BUTTONS;
+    return undefined;
+  }
+
+  /**
+   * Deal creation in chat. Returns true when the message belonged to a draft.
+   * Explicit commands (HELP, STATUS VSP-..., a deal button) keep working while a
+   * draft is open; free text and draft buttons go to the draft.
+   */
+  private async handleDraft(
+    message: WhatsAppInboundMessage,
+    intent: WhatsAppIntent,
+    account: Account,
+    idempotency: (endpoint: string) => IdempotencyContext,
+    serviceWindowExpiresAt: string,
+  ): Promise<boolean> {
+    const drafts = this.drafts!;
+    const buttonId = message.interactiveId;
+    const isDraftButton = buttonId?.startsWith('DRAFT:') ?? false;
+    const say = async (text: string, interactive?: WhatsAppInteractive) => {
+      await this.enqueue(message.from, text, account.id, false, serviceWindowExpiresAt, ...(interactive ? [interactive] : []));
+    };
+
+    if (intent.type === 'new') {
+      if (!this.transactions.create) return false;
+      const outcome = startDraft(account.roles);
+      if (outcome.kind === 'prompt') {
+        await drafts.save(account.id, outcome.draft);
+        await say(outcome.text, outcome.interactive);
+      }
+      return true;
+    }
+
+    if (!isDraftButton && intent.type !== 'unknown') return false;
+    if (message.type !== undefined && message.type !== 'text' && message.type !== 'interactive') return false;
+    const draft = await drafts.get(account.id);
+    if (!draft) {
+      if (isDraftButton) {
+        await say('That deal draft has expired. Start a new one.', MENU_BUTTONS);
+        return true;
+      }
+      return false;
+    }
+
+    const outcome = await advanceDraft(
+      draft,
+      { ...(message.text !== undefined ? { text: message.text } : {}), ...(buttonId ? { buttonId } : {}) },
+      account.roles,
+      { findCounterparty: (identifier, role) => drafts.findCounterparty(account.id, identifier, role) },
+    );
+    if (outcome.kind === 'cancelled') {
+      await drafts.clear(account.id);
+      await say('Deal cancelled. Nothing was created.', MENU_BUTTONS);
+      return true;
+    }
+    if (outcome.kind === 'prompt') {
+      await drafts.save(account.id, outcome.draft);
+      await say(outcome.text, outcome.interactive);
+      return true;
+    }
+    await this.createFromDraft(account, outcome.request, idempotency, say);
+    return true;
+  }
+
+  private async createFromDraft(
+    account: Account,
+    request: CreateRequest,
+    idempotency: (endpoint: string) => IdempotencyContext,
+    say: (text: string, interactive?: WhatsAppInteractive) => Promise<void>,
+  ): Promise<void> {
+    let created: Record<string, unknown>;
+    try {
+      created = await this.transactions.create!(account.id, {
+        title: request.title,
+        amountKobo: request.amountKobo,
+        initiatorRole: request.role,
+        counterpartyReference: request.counterpartyReference,
+        dispatchDays: request.dispatchDays,
+      }, idempotency('create'));
+    } catch (error) {
+      const code = error instanceof Error ? error.message : '';
+      const reasons: Record<string, string> = {
+        INITIATOR_ROLE_REQUIRED: 'Your account is not set up for that role. Update it on the website, then try again.',
+        INITIATOR_NOT_VERIFIED: 'Verify your email or phone number on the website before creating a deal.',
+        COUNTERPARTY_NOT_FOUND: 'The other person is no longer available for deals. Check their reference and start again.',
+      };
+      const reason = reasons[code];
+      if (reason) {
+        await this.drafts!.clear(account.id);
+        await say(reason, MENU_BUTTONS);
+        return;
+      }
+      throw error;
+    }
+    await this.drafts!.clear(account.id);
+    const reference = String(created.reference);
+    const checkout = created.checkout as { token?: unknown } | undefined;
+    const token = typeof checkout?.token === 'string' && /^[0-9a-f]{32}$/.test(checkout.token) ? checkout.token : null;
+    const url = token ? new URL(`/checkout/${token}`, config.API_ORIGIN ?? config.WEB_ORIGIN).toString() : null;
+    const lines = request.role === 'SELLER'
+      ? [
+          `Deal ${reference} created.`,
+          url ? `Send this payment link to your buyer:\n${url}` : 'Open the deal on the website to get the payment link.',
+          'Do not send the item until Verispon tells you the payment is confirmed.',
+        ]
+      : [
+          `Deal ${reference} created.`,
+          url ? `Pay here when you are ready:\n${url}` : 'Open the deal on the website to pay.',
+          'Your money is held until you confirm you received the item.',
+        ];
+    await say(lines.join('\n\n'), buttons({ id: `DEAL:${reference}`, title: 'Deal status' }, { id: 'MENU', title: 'Menu' }));
   }
 
   private receivedAt(timestamp?: string): Date {
@@ -320,10 +487,25 @@ export class WhatsAppCommandService {
     if (intent.type === 'stop' || intent.type === 'start') {
       return { kind: 'notice', notice: 'unknown' };
     }
+    if (intent.type === 'menu') return { kind: 'menu', name: account.name };
+    if (intent.type === 'new') return { kind: 'error', text: 'Create new deals on the website for now.' };
     if (intent.type === 'help') {
       const result = await this.transactions.list(account.id, { states: [], limit: 100, offset: 0 });
       const open = openTransactions(result.transactions).map((transaction) => transaction.reference).slice(0, 5);
       return { kind: 'help', openReferences: open };
+    }
+    if (intent.type === 'list' && this.drafts) {
+      const result = await this.transactions.list(account.id, { states: [], limit: 100, offset: 0 });
+      return {
+        kind: 'deals',
+        rows: openTransactions(result.transactions).slice(0, 10).map((item) => ({
+          reference: item.reference,
+          title: item.title,
+          amount_kobo: item.amount_kobo,
+          state: item.state,
+          role: item.role,
+        })),
+      };
     }
     if (intent.type === 'list') {
       const result = await this.transactions.list(account.id, { states: [], limit: 100, offset: 0 });
@@ -371,7 +553,7 @@ export class WhatsAppCommandService {
     const rawDetail = await this.transactions.detail(account.id, transactionId);
     if (!rawDetail) throw new ResourceNotFoundError();
     const transaction = readTransaction(rawDetail);
-    if (intent.type === 'status') return { kind: 'status', transaction };
+    if (intent.type === 'status' || intent.type === 'deal') return { kind: 'status', transaction };
     if (intent.type === 'fee') {
       const ownFee = transaction.role === 'buyer'
         ? transaction.fees.buyer_fee_kobo
@@ -402,5 +584,11 @@ export class WhatsAppCommandService {
 
 export function parseInteractiveCommand(id: string): WhatsAppIntent | null {
   const intent = interactiveCommands.get(id);
-  return intent ?? null;
+  if (intent) return intent;
+  const prefixed = new RegExp(`^(DEAL|STATUS|LINK|FEE):(${REFERENCE})$`).exec(id);
+  if (prefixed) {
+    const type = prefixed[1]!.toLowerCase() as 'deal' | 'status' | 'link' | 'fee';
+    return { type, reference: prefixed[2]! };
+  }
+  return null;
 }

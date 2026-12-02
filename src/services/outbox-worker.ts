@@ -10,6 +10,7 @@ import { PayoutService } from './payout-service.js';
 import { findOpenPaymentIntents, reconcilePayments } from './payment-reconciler.js';
 import { payoutDispatchPosting, payoutSettlementPosting, assertBalanced } from '../domain/ledger.js';
 import { randomUUID } from 'node:crypto';
+import { parseStoredInteractive, type WhatsAppInteractive } from '../domain/whatsapp-interactive.js';
 import {
   registeredWhatsAppTemplate,
   type WhatsAppTemplate,
@@ -28,6 +29,8 @@ interface WhatsAppSendOptions {
   allowOptOutConfirmation?: boolean;
   serviceWindowExpiresAt?: string;
   fallbackTemplate?: WhatsAppTemplate;
+  /** Buttons or a list to send with the text while the service window is open. */
+  interactive?: WhatsAppInteractive;
 }
 
 export class OutboxWorker {
@@ -100,7 +103,8 @@ export class OutboxWorker {
     const serviceWindowOpen = (lastInbound !== undefined && Date.now() - lastInbound < 24 * 60 * 60 * 1000)
       || (Number.isFinite(payloadExpiry) && payloadExpiry > Date.now());
     if (serviceWindowOpen) {
-      await this.whatsapp.sendText(phone, text);
+      if (options.interactive) await this.whatsapp.sendInteractive(phone, text, options.interactive);
+      else await this.whatsapp.sendText(phone, text);
       return true;
     }
     if (!options.fallbackTemplate) return false;
@@ -156,6 +160,7 @@ export class OutboxWorker {
       const phone = event.payload.phone;
       const text = event.payload.text;
       if (typeof phone !== 'string' || typeof text !== 'string') throw new Error('WhatsApp reply is malformed');
+      const interactive = parseStoredInteractive(event.payload.interactive);
       await this.sendWhatsAppIfAllowed(
         phone,
         text,
@@ -168,6 +173,7 @@ export class OutboxWorker {
           fallbackTemplate: registeredWhatsAppTemplate(
             event.payload.allow_opt_out_confirmation === true ? 'opt_out_confirmation' : 'account_update',
           ),
+          ...(interactive ? { interactive } : {}),
         },
       );
       return;

@@ -106,6 +106,8 @@ export type WhatsAppReplyData =
   | { kind: 'location'; latitude: number; longitude: number }
   | { kind: 'media'; reference?: string; evidenceType?: string }
   | { kind: 'help'; openReferences: string[] }
+  | { kind: 'menu'; name: string }
+  | { kind: 'deals'; rows: Array<{ reference: string; title: string; amount_kobo: number; state: TransactionState; role: 'buyer' | 'seller' }> }
   | { kind: 'list'; transactions: WhatsAppTransactionView[] }
   | { kind: 'status'; transaction: WhatsAppTransactionView }
   | { kind: 'fee'; transaction: WhatsAppTransactionView; amountKobo: number }
@@ -143,6 +145,14 @@ export class WhatsAppReplyService {
         ? `Open: ${data.openReferences.slice(0, 3).join(', ')}.`
         : 'You have no open transactions.';
       return `${open}\nSTATUS/LINK/FEE VSP-123456; LIST.\nCONFIRM VSP-123456; DISPUTE VSP-123456 REASON | details; START/STOP.`;
+    }
+    if (data.kind === 'menu') {
+      const first = data.name.trim().split(/\s+/)[0] ?? '';
+      return `Hi${first ? ` ${first.slice(0, 30)}` : ''}, welcome to Verispon.\nYour money is held safely until the item arrives as agreed.\nWhat would you like to do?`;
+    }
+    if (data.kind === 'deals') {
+      if (!data.rows.length) return 'You have no open deals. Start one with New deal.';
+      return `You have ${data.rows.length} open deal${data.rows.length === 1 ? '' : 's'}. Tap Open a deal to see one.`;
     }
     if (data.kind === 'list') {
       if (!data.transactions.length) return 'You have no open transactions.';
