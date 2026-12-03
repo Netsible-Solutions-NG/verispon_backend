@@ -150,7 +150,8 @@ describe('menu and button ids', () => {
   it('reads deal buttons and ignores forged ids', () => {
     expect(parseInteractiveCommand('DEAL:VSP-123456')).toEqual({ type: 'deal', reference: 'VSP-123456' });
     expect(parseInteractiveCommand('LINK:VSP-123456')).toEqual({ type: 'link', reference: 'VSP-123456' });
-    expect(parseInteractiveCommand('CONFIRM:VSP-123456')).toBeNull();
+    expect(parseInteractiveCommand('CONFIRM:VSP-123456')).toEqual({ type: 'confirm', reference: 'VSP-123456' });
+    expect(parseInteractiveCommand('RELEASE:VSP-123456')).toBeNull();
     expect(parseInteractiveCommand('DEAL:VSP-1; drop table')).toBeNull();
   });
 });

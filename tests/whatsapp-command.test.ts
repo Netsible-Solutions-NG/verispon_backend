@@ -146,12 +146,12 @@ describe('WhatsAppCommandService', () => {
     };
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const service = new WhatsAppCommandService(auth, transactions, escrow, enqueue);
-    escrow.transition.mockRejectedValue(new AuthorizationError());
+    escrow.openDispute.mockRejectedValue(new AuthorizationError());
 
     await service.handle({
       id: 'wamid.2',
       from: '2348000000000',
-      text: 'CONFIRM VSP-123456',
+      text: 'DISPUTE VSP-123456 ITEM_DAMAGED | The item arrived damaged and cannot be used.',
     });
     expect(enqueue).toHaveBeenCalledWith(
       '2348000000000',
@@ -162,7 +162,7 @@ describe('WhatsAppCommandService', () => {
     );
   });
 
-  it('uses only the engine-approved RELEASED transition for receipt confirmation', async () => {
+  it('never releases money from chat: CONFIRM sends the signed-in deal page instead', async () => {
     const auth = {
       accountByPhone: vi.fn().mockResolvedValue(account),
       setWhatsAppPreference: vi.fn(),
@@ -174,7 +174,7 @@ describe('WhatsAppCommandService', () => {
         id: 'transaction-1',
         reference: 'VSP-123456',
         title: 'Phone',
-        state: 'RELEASED',
+        state: 'BUYER_INSPECTION',
         role: 'buyer',
         amount_kobo: 4_500_000,
         photos_enabled: false,
@@ -184,7 +184,7 @@ describe('WhatsAppCommandService', () => {
       }),
     };
     const escrow = {
-      transition: vi.fn().mockResolvedValue({ transaction_id: 'transaction-1', state: 'RELEASED' }),
+      transition: vi.fn(),
       openDispute: vi.fn(),
     };
     const enqueue = vi.fn().mockResolvedValue(undefined);
@@ -192,17 +192,9 @@ describe('WhatsAppCommandService', () => {
 
     await service.handle({ id: 'wamid.confirm', from: '2348000000000', text: 'CONFIRM VSP-123456' });
 
-    expect(escrow.transition).toHaveBeenCalledWith(
-      'transaction-1',
-      account.id,
-      'RELEASED',
-      'Confirmed through WhatsApp',
-      expect.objectContaining({ key: 'wamid.confirm', endpoint: 'whatsapp.confirm' }),
-    );
-    expect(transactions.detail.mock.invocationCallOrder[0]).toBeGreaterThan(
-      escrow.transition.mock.invocationCallOrder[0]!,
-    );
-    expect(enqueue.mock.calls[0]?.[1]).toContain('VSP-123456 is now released.');
+    expect(escrow.transition).not.toHaveBeenCalled();
+    expect(enqueue.mock.calls[0]?.[1]).toContain('/dashboard/transactions/transaction-1');
+    expect(enqueue.mock.calls[0]?.[1]).toMatch(/cannot be undone/);
   });
 
   it('marks an idempotent replay as settled without sending a second reply', async () => {
@@ -221,9 +213,9 @@ describe('WhatsAppCommandService', () => {
     };
     const enqueue = vi.fn().mockResolvedValue(undefined);
     const service = new WhatsAppCommandService(auth, transactions, escrow, enqueue);
-    escrow.transition.mockRejectedValue(new IdempotencyConflictError());
+    escrow.openDispute.mockRejectedValue(new IdempotencyConflictError());
 
-    await service.handle({ id: 'wamid.replay', from: '2348000000000', text: 'CONFIRM VSP-123456' });
+    await service.handle({ id: 'wamid.replay', from: '2348000000000', text: 'DISPUTE VSP-123456 ITEM_DAMAGED | The item arrived damaged and cannot be used.' });
 
     expect(enqueue).not.toHaveBeenCalled();
   });

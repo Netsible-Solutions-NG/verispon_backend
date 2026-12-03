@@ -107,6 +107,7 @@ export type WhatsAppReplyData =
   | { kind: 'media'; reference?: string; evidenceType?: string }
   | { kind: 'help'; openReferences: string[] }
   | { kind: 'menu'; name: string }
+  | { kind: 'confirm_link'; reference: string; role: 'buyer' | 'seller'; state: TransactionState; url: string }
   | { kind: 'deals'; rows: Array<{ reference: string; title: string; amount_kobo: number; state: TransactionState; role: 'buyer' | 'seller' }> }
   | { kind: 'list'; transactions: WhatsAppTransactionView[] }
   | { kind: 'status'; transaction: WhatsAppTransactionView }
@@ -145,6 +146,13 @@ export class WhatsAppReplyService {
         ? `Open: ${data.openReferences.slice(0, 3).join(', ')}.`
         : 'You have no open transactions.';
       return `${open}\nSTATUS/LINK/FEE VSP-123456; LIST.\nCONFIRM VSP-123456; DISPUTE VSP-123456 REASON | details; START/STOP.`;
+    }
+    if (data.kind === 'confirm_link') {
+      if (data.role !== 'buyer') return `${data.reference}: only the buyer confirms receipt.\n${stateCopy[data.state].next}`;
+      if (data.state !== 'DELIVERED' && data.state !== 'BUYER_INSPECTION') {
+        return `${data.reference}: there is nothing to confirm yet. It is ${stateCopy[data.state].label}.\n${stateCopy[data.state].next}`;
+      }
+      return `${data.reference}: confirm only after you have checked the item. Confirming pays the seller and cannot be undone.\nConfirm on your deal page:\n${data.url}`;
     }
     if (data.kind === 'menu') {
       const first = data.name.trim().split(/\s+/)[0] ?? '';

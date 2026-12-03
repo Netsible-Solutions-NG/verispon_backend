@@ -1,7 +1,12 @@
 import type { Pool } from 'pg';
 import type { Counterparty, DealDraft, DraftRole, DraftStep } from '../domain/whatsapp-deal-draft.js';
 
+export interface DisputeDraft { reference: string; reason: string | null }
+
 export interface WhatsAppDraftStore {
+  getDispute?(accountId: string): Promise<DisputeDraft | null>;
+  saveDispute?(accountId: string, draft: DisputeDraft): Promise<void>;
+  clearDispute?(accountId: string): Promise<void>;
   get(accountId: string): Promise<DealDraft | null>;
   save(accountId: string, draft: DealDraft): Promise<void>;
   clear(accountId: string): Promise<void>;
@@ -57,5 +62,29 @@ export class PostgresWhatsAppDraftStore implements WhatsAppDraftStore {
       [identifier.reference ?? identifier.phone, callerAccountId, role],
     );
     return result.rows[0] ?? null;
+  }
+
+  async getDispute(accountId: string): Promise<DisputeDraft | null> {
+    const result = await this.pool.query<{ transaction_reference: string; reason: string | null }>(
+      `select transaction_reference, reason from whatsapp_dispute_drafts
+       where account_id = $1 and updated_at > now() - ($2 * interval '1 minute')`,
+      [accountId, DRAFT_TTL_MINUTES],
+    );
+    const row = result.rows[0];
+    return row ? { reference: row.transaction_reference, reason: row.reason } : null;
+  }
+
+  async saveDispute(accountId: string, draft: DisputeDraft): Promise<void> {
+    await this.pool.query(
+      `insert into whatsapp_dispute_drafts (account_id, transaction_reference, reason, updated_at)
+       values ($1, $2, $3, now())
+       on conflict (account_id) do update
+         set transaction_reference = excluded.transaction_reference, reason = excluded.reason, updated_at = now()`,
+      [accountId, draft.reference, draft.reason],
+    );
+  }
+
+  async clearDispute(accountId: string): Promise<void> {
+    await this.pool.query('delete from whatsapp_dispute_drafts where account_id = $1', [accountId]);
   }
 }
