@@ -23,6 +23,7 @@ import { createPayoutDestinationRouter } from './routes/payout-destination-route
 import { CheckoutService, PostgresCheckoutRepository } from './services/checkout-service.js';
 import { createCheckoutRouter } from './routes/checkout-routes.js';
 import { createSellerProfileRouter } from './routes/seller-profile-routes.js';
+import { createIdentityRouter } from './routes/identity-routes.js';
 
 /**
  * Number of migrations that must be applied before the API can serve traffic.
@@ -119,6 +120,7 @@ export function createApp() {
       new EscrowService(new PostgresEscrowRepository()),
       objectStorageConfigured() ? new CloudinaryObjectStorage() : null,
     ));
+    app.use('/api/accounts/identity', createIdentityRouter(pool, auth));
     app.use('/api/accounts/payout-destination', createPayoutDestinationRouter(pool, auth));
     app.use('/api/whatsapp', createWhatsAppRouter(pool, auth, new PostgresTransactionRepository(pool), new EscrowService(new PostgresEscrowRepository())));
     app.use('/api/internal/nomba', createNombaRouter(pool, new EscrowService(new PostgresEscrowRepository())));

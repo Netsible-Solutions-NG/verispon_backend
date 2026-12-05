@@ -34,6 +34,13 @@ export class PayoutDestinationMissingError extends Error {
   }
 }
 
+export class SellerIdentityUnverifiedError extends Error {
+  constructor() {
+    super('Seller NIN is not verified; payout waits until it is');
+    this.name = 'SellerIdentityUnverifiedError';
+  }
+}
+
 export class PayoutService {
   private readonly nomba = new NombaAdapter();
 
@@ -118,6 +125,10 @@ export class PayoutService {
       );
       const destination = destinationResult.rows[0];
       if (!destination) throw new PayoutDestinationMissingError();
+      const identity = await client.query<QueryResultRow & { nin_verified_at: string | null }>(
+        'select nin_verified_at from accounts where id = $1', [transaction.seller_account_id],
+      );
+      if (!identity.rows[0]?.nin_verified_at) throw new SellerIdentityUnverifiedError();
       const destinationData = JSON.parse(decryptSecret(destination.encrypted_destination, APPLICATION_SECRET)) as { accountNumber: string };
 
       if (existing.rows[0]) {

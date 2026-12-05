@@ -40,6 +40,9 @@ services:
         sync: false
       - key: NOMBA_WEBHOOK_SECRET
         sync: false
+      - key: DOJAH_APP_ID
+        sync: false      - key: DOJAH_SECRET_KEY
+        sync: false
       - key: META_WHATSAPP_TOKEN
         sync: false
       - key: META_WHATSAPP_PHONE_NUMBER_ID

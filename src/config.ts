@@ -48,6 +48,10 @@ export const configSchema = z.object({
   NOMBA_CLIENT_ID: optionalString,
   NOMBA_CLIENT_SECRET: optionalString,
   NOMBA_WEBHOOK_SECRET: optionalString,
+  // Dojah NIN verification. Sandbox: https://sandbox.dojah.io
+  DOJAH_API_BASE_URL: z.preprocess((value) => value === '' ? undefined : value, z.string().url().default('https://api.dojah.io')),
+  DOJAH_APP_ID: optionalString,
+  DOJAH_SECRET_KEY: optionalString,
 });
 
 export const config = configSchema.parse(process.env);
