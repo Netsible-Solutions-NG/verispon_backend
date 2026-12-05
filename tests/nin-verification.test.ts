@@ -53,7 +53,19 @@ describe('Dojah adapter', () => {
   });
 
   it('refuses to call Dojah when it is not configured', async () => {
-    expect(new DojahAdapter().configured).toBe(false);
+    const saved = [process.env.DOJAH_APP_ID, process.env.DOJAH_SECRET_KEY];
+    process.env.DOJAH_APP_ID = '';
+    process.env.DOJAH_SECRET_KEY = '';
+    vi.resetModules();
+    const fresh = await import('../src/adapters/dojah.js');
+    const fetcher = vi.fn();
+    const adapter = new fresh.DojahAdapter(fetcher as unknown as typeof fetch);
+    expect(adapter.configured).toBe(false);
+    await expect(adapter.lookupNin('12345678901')).rejects.toBeInstanceOf(fresh.DojahNotConfiguredError);
+    expect(fetcher).not.toHaveBeenCalled();
+    process.env.DOJAH_APP_ID = saved[0] ?? '';
+    process.env.DOJAH_SECRET_KEY = saved[1] ?? '';
+    expect(DojahAdapter).toBeDefined();
     expect(NinNotFoundError).toBeDefined();
   });
 });
