@@ -1,3 +1,4 @@
+import type { NextStepId } from '../domain/next-steps.js';
 import { TRANSACTION_STATES, type TransactionState } from '../domain/escrow.js';
 
 export interface WhatsAppTransactionView {
@@ -14,6 +15,8 @@ export interface WhatsAppTransactionView {
     expires_at: string | null;
   } | null;
   actions: Array<{ to: string; label: string }>;
+  /** The shared next-step list (see domain/next-steps.ts); the deal card is drawn from it. */
+  next_steps: NextStepId[];
 }
 
 const stateCopy = {

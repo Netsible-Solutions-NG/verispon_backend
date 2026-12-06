@@ -6,6 +6,7 @@ import { checkoutExpiresAt, newCheckoutToken } from '../domain/checkout.js';
 import { assignTransactionParties } from '../domain/transaction-parties.js';
 import { beginIdempotentTransaction, type IdempotencyContext } from '../db/idempotency.js';
 import { disputeDecisionDueAt, presentLockedTerms } from '../domain/dispute-deadlines.js';
+import { nextSteps } from '../domain/next-steps.js';
 
 export interface TransactionListItem {
   id: string;
@@ -303,6 +304,12 @@ export class PostgresTransactionRepository {
       ? { buyer_fee_kobo: safeKobo(row.buyer_fee_kobo), buyer_total_kobo: safeKobo(row.buyer_total_kobo) }
       : { seller_fee_kobo: safeKobo(row.seller_fee_kobo), seller_net_kobo: safeKobo(row.seller_net_kobo) };
     const actions = clientActions(row.state, role, dispute.rows.length > 0);
+    const steps = nextSteps({
+      state: row.state,
+      role,
+      hasDispute: dispute.rows.length > 0,
+      hasCheckout: row.checkout_token !== null,
+    });
 
     return {
       id: row.id,
@@ -379,6 +386,7 @@ export class PostgresTransactionRepository {
       } : null,
       timeline: timeline.rows.map((event) => ({ state: event.state, actor: event.actor, note: event.note, at: (event.at as Date).toISOString() })),
       actions,
+      next_steps: steps,
       created_at: row.created_at.toISOString(),
       updated_at: row.updated_at.toISOString(),
     };

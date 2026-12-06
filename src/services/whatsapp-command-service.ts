@@ -20,6 +20,7 @@ import {
   WhatsAppReplyService,
 } from './whatsapp-reply-service.js';
 import { IdempotencyConflictError } from '../db/idempotency.js';
+import { nextSteps, NEXT_STEP_IDS, type NextStepId } from '../domain/next-steps.js';
 import { buttons, list, type WhatsAppInteractive } from '../domain/whatsapp-interactive.js';
 import { advanceDraft, naira, startDraft, type CreateRequest } from '../domain/whatsapp-deal-draft.js';
 import type { WhatsAppDraftStore } from '../repositories/whatsapp-draft-repository.js';
@@ -130,6 +131,26 @@ function readTransaction(value: Record<string, unknown>): WhatsAppTransactionVie
   const validCheckoutUrl = checkoutUrl && /^\/checkout\/[0-9a-f]{32}$/.test(checkoutUrl)
     ? checkoutUrl
     : null;
+  const parsedCheckout = checkout
+    && validCheckoutUrl
+    ? {
+        url: validCheckoutUrl,
+        expires_at: typeof checkout.expires_at === 'string' ? checkout.expires_at : null,
+      }
+    : null;
+  // Older API responses carry no next_steps; derive them the same way the API
+  // does so the card never falls back to rules of its own.
+  const stepIds = Array.isArray(value.next_steps)
+    ? value.next_steps.flatMap((step) => {
+        const id = step && typeof step === 'object' ? (step as Record<string, unknown>).id : undefined;
+        return typeof id === 'string' && NEXT_STEP_IDS.has(id as NextStepId) ? [id as NextStepId] : [];
+      })
+    : nextSteps({
+        state: value.state,
+        role,
+        hasDispute: value.dispute !== null && value.dispute !== undefined,
+        hasCheckout: parsedCheckout !== null,
+      }).map((step) => step.id);
   return {
     id: value.id,
     reference: value.reference,
@@ -139,13 +160,8 @@ function readTransaction(value: Record<string, unknown>): WhatsAppTransactionVie
     amount_kobo: value.amount_kobo,
     photos_enabled: value.photos_enabled,
     fees,
-    checkout: checkout
-      && validCheckoutUrl
-      ? {
-          url: validCheckoutUrl,
-          expires_at: typeof checkout.expires_at === 'string' ? checkout.expires_at : null,
-        }
-      : null,
+    checkout: parsedCheckout,
+    next_steps: stepIds,
     actions: actionsValue.flatMap((action) => {
       if (!action || typeof action !== 'object') return [];
       const candidate = action as Record<string, unknown>;
@@ -340,17 +356,18 @@ export class WhatsAppCommandService {
     if (reply.kind === 'status') {
       const t = reply.transaction;
       const menu = { id: 'MENU', title: 'Menu' };
-      const payable = t.checkout !== null && ['CREATED', 'AWAITING_BUYER_VERIFICATION', 'AWAITING_PAYMENT'].includes(t.state);
-      if (payable) {
-        return buttons({ id: `LINK:${t.reference}`, title: t.role === 'buyer' ? 'Pay now' : 'Payment link' }, { id: `FEE:${t.reference}`, title: 'My fee' }, menu);
-      }
-      if (t.role === 'buyer' && (t.state === 'DELIVERED' || t.state === 'BUYER_INSPECTION')) {
-        return buttons({ id: `CONFIRM:${t.reference}`, title: 'Received it' }, { id: `REPORT:${t.reference}`, title: 'Report a problem' }, menu);
-      }
-      if (t.role === 'buyer' && disputable(t.state)) {
-        return buttons({ id: `REPORT:${t.reference}`, title: 'Report a problem' }, { id: `FEE:${t.reference}`, title: 'My fee' }, menu);
-      }
-      return buttons({ id: `FEE:${t.reference}`, title: 'My fee' }, menu);
+      // Drawn from the same next-step list the web deal page uses, so the two
+      // channels offer the same thing for the same deal.
+      const has = (id: NextStepId) => t.next_steps.includes(id);
+      const primary = has('PAY') || has('SHARE_PAYMENT_LINK')
+        ? { id: `LINK:${t.reference}`, title: has('PAY') ? 'Pay now' : 'Payment link' }
+        : has('CONFIRM_RECEIPT') || has('START_INSPECTION')
+          ? { id: `CONFIRM:${t.reference}`, title: 'Received it' }
+          : null;
+      const report = has('RAISE_DISPUTE') ? { id: `REPORT:${t.reference}`, title: 'Report a problem' } : null;
+      const fee = { id: `FEE:${t.reference}`, title: 'My fee' };
+      const picked = [primary, report, fee].filter((b): b is { id: string; title: string } => b !== null).slice(0, 2);
+      return buttons(...picked, menu);
     }
     if (reply.kind === 'confirm_link') {
       return buttons({ id: `DEAL:${reply.reference}`, title: 'Deal status' }, { id: 'MENU', title: 'Menu' });

@@ -688,6 +688,17 @@ components:
         actions:
           type: array
           items: { type: object }
+        next_steps:
+          description: What this party can do next. The WhatsApp deal card and the web deal page both draw from this list.
+          type: array
+          items:
+            type: object
+            required: [id]
+            properties:
+              id:
+                type: string
+                enum: [PAY, SHARE_PAYMENT_LINK, SEND_TERMS, VERIFY_TERMS, START_PROCESSING, MARK_DISPATCHED, RECORD_DELIVERY, START_INSPECTION, CONFIRM_RECEIPT, RAISE_DISPUTE, RESPOND_TO_DISPUTE, UPLOAD_EVIDENCE, ASSIGN_RIDER, TRACK_DELIVERY]
+              to: { $ref: "#/components/schemas/TransactionState" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     Delivery:
