@@ -95,6 +95,8 @@ export function createIdentityRouter(pool: Pool, auth: AuthService, dojah = new 
           response.status(503).json({ error: { code: 'IDENTITY_UNAVAILABLE', message: 'Identity verification is not available right now.' } });
           return;
         }
+        // Log the provider failure (status only, never the NIN) so a bad key or outage is visible.
+        console.error('Dojah NIN lookup failed:', error instanceof Error ? error.message : error);
         await record('PROVIDER_ERROR');
         response.status(502).json({ error: { code: 'IDENTITY_PROVIDER_ERROR', message: 'Identity check failed. Please try again shortly.' } });
         return;
