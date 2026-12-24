@@ -31,6 +31,7 @@ function safeAccount(account: Account) {
     capabilities: account.capabilities,
     email_verified_at: account.emailVerifiedAt?.toISOString() ?? null,
     phone_verified_at: account.phoneVerifiedAt?.toISOString() ?? null,
+    created_at: account.createdAt?.toISOString() ?? null,
   };
 }
 

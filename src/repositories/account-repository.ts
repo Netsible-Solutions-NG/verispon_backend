@@ -17,6 +17,7 @@ export interface Account {
   frozenAt: Date | null;
   whatsappConsentAt: Date | null;
   whatsappOptedOutAt: Date | null;
+  createdAt?: Date | null;
 }
 
 interface AccountRow extends QueryResultRow {
@@ -33,6 +34,7 @@ interface AccountRow extends QueryResultRow {
   frozen_at: Date | null;
   whatsapp_consent_at: Date | null;
   whatsapp_opted_out_at: Date | null;
+  created_at?: Date | null;
 }
 
 function normalizePhone(input: string | null | undefined): string | null {
@@ -43,6 +45,18 @@ function normalizePhone(input: string | null | undefined): string | null {
   return digits.length > 0 ? digits : null;
 }
 
+/**
+ * node-pg only parses arrays of built-in types. A custom enum array such as
+ * `account_role[]` arrives as the literal text "{BUYER,SELLER}", so it is parsed here.
+ */
+function pgArray<T extends string>(value: T[] | string | null | undefined): T[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return [];
+  const inner = value.replace(/^\{|\}$/g, '').trim();
+  if (!inner) return [];
+  return inner.split(',').map((item) => item.trim().replace(/^"|"$/g, '') as T);
+}
+
 function mapAccount(row: AccountRow): Account {
   return {
     id: row.id,
@@ -51,13 +65,14 @@ function mapAccount(row: AccountRow): Account {
     email: row.email,
     phone: row.phone,
     passcodeHash: row.passcode_hash,
-    roles: row.roles,
-    capabilities: row.capabilities,
+    roles: pgArray(row.roles),
+    capabilities: pgArray(row.capabilities),
     emailVerifiedAt: row.email_verified_at,
     phoneVerifiedAt: row.phone_verified_at,
     frozenAt: row.frozen_at,
     whatsappConsentAt: row.whatsapp_consent_at,
     whatsappOptedOutAt: row.whatsapp_opted_out_at,
+    createdAt: row.created_at ?? null,
   };
 }
 
@@ -72,7 +87,7 @@ export class PostgresAccountRepository {
        values ($1, $2, $3, $4, $5, $6, $7::account_role[])
        returning id, reference, name, email::text, phone, passcode_hash, roles,
                  coalesce(array(select capability::text from account_admin_capabilities where account_id = accounts.id), '{}') as capabilities,
-                 email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at`,
+                 email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at, created_at`,
       [randomUUID(), reference, input.name, input.email.toLowerCase(), phone, input.passcodeHash, input.roles],
     );
     return mapAccount(result.rows[0]!);
@@ -85,7 +100,7 @@ export class PostgresAccountRepository {
     const result = await this.pool.query<AccountRow>(
                   `select id, reference, name, email::text, phone, passcode_hash, roles,
               coalesce(array(select capability::text from account_admin_capabilities where account_id = accounts.id), '{}') as capabilities,
-                    email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at
+                    email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at, created_at
        from accounts where deleted_at is null and (email = $1 or phone = $2 or phone = $3) limit 1`,
       [normalized, phone, trimmed.replace(/^\+/, '')],
     );
@@ -96,7 +111,7 @@ export class PostgresAccountRepository {
     const result = await this.pool.query<AccountRow>(
                   `select id, reference, name, email::text, phone, passcode_hash, roles,
               coalesce(array(select capability::text from account_admin_capabilities where account_id = accounts.id), '{}') as capabilities,
-                    email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at
+                    email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at, created_at
        from accounts where id = $1 and deleted_at is null`,
       [id],
     );
@@ -112,7 +127,7 @@ export class PostgresAccountRepository {
     const result = await this.pool.query<AccountRow>(
       `select id, reference, name, email::text, phone, passcode_hash, roles,
               coalesce(array(select capability::text from account_admin_capabilities where account_id = accounts.id), '{}') as capabilities,
-              email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at
+              email_verified_at, phone_verified_at, frozen_at, whatsapp_consent_at, whatsapp_opted_out_at, created_at
        from accounts where phone = $1 and phone_verified_at is not null and deleted_at is null limit 1`,
       [normalized],
     );
