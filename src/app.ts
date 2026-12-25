@@ -37,7 +37,8 @@ const REQUIRED_MIGRATION_COUNT = 13;
  * Object storage is optional in the sense that the API still boots without it,
  * but a deployment that reaches production without it silently loses evidence
  * uploads, so readiness treats it as required rather than degrading quietly.
- */
+ 
+*/
 function objectStorageConfigured(): boolean {
   return Boolean(config.CLOUDINARY_CLOUD_NAME && config.CLOUDINARY_API_KEY && config.CLOUDINARY_API_SECRET);
 }
